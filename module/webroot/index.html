@@ -88,8 +88,10 @@
     border: 1px solid var(--border);
     border-radius: 14px;
     margin-bottom: 8px;
+    gap: 10px;
   }
   .pkg { font-size: 13.5px; font-weight: 500; word-break: break-all; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
   .badge {
     display: inline-block;
     font-size: 10.5px;
@@ -97,7 +99,10 @@
     border-radius: 6px;
     background: rgba(48, 209, 88, 0.15);
     color: var(--accent);
-    margin-top: 4px;
+  }
+  .badge-auto {
+    background: rgba(10, 132, 255, 0.16);
+    color: #5ac8fa;
   }
   .toast {
     position: fixed;
@@ -119,13 +124,13 @@
 </head>
 <body>
   <h1>ART EnsureModifiable Patch</h1>
-  <div class="subtitle">Isolated per-app runtime patch • No reboot required</div>
+  <div class="subtitle">Stealth per-app patch • Compatible with Shamiko &amp; NoHello</div>
 
   <div class="card">
     <div class="row">
       <div>
         <div class="title">Auto-Detect Protected Apps</div>
-        <div class="desc">Automatically patches apps containing <code>libnpdcc.so</code> while leaving system and normal apps completely untouched.</div>
+        <div class="desc">Automatically patches apps containing <code>libnpdcc.so</code> while leaving system and normal apps untouched.</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="autoToggle" checked>
@@ -142,6 +147,8 @@
   const MODDIR = "/data/adb/modules/art_final_patch";
   let allPackages = [];
   let selectedSet = new Set();
+  let autoDetectedSet = new Set();
+  let autoEnabled = true;
 
   function showToast(msg) {
     const t = document.getElementById("toast");
@@ -173,9 +180,11 @@
   }
 
   async function saveAutoDetect(enabled) {
+    autoEnabled = enabled;
     const val = enabled ? "1" : "0";
     await execCmd(`echo 'auto_detect=${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop`);
     showToast(`Auto-Detect ${enabled ? "Enabled" : "Disabled"}`);
+    renderList();
   }
 
   function renderList() {
@@ -185,9 +194,9 @@
 
     const filtered = allPackages.filter(p => !q || p.toLowerCase().includes(q));
     filtered.sort((a, b) => {
-      const as = selectedSet.has(a) ? 0 : 1;
-      const bs = selectedSet.has(b) ? 0 : 1;
-      return as - bs || a.localeCompare(b);
+      const aActive = (selectedSet.has(a) || (autoEnabled && autoDetectedSet.has(a))) ? 0 : 1;
+      const bActive = (selectedSet.has(b) || (autoEnabled && autoDetectedSet.has(b))) ? 0 : 1;
+      return aActive - bActive || a.localeCompare(b);
     });
 
     for (const pkg of filtered) {
@@ -200,18 +209,31 @@
       title.textContent = pkg;
       left.appendChild(title);
 
-      if (selectedSet.has(pkg)) {
-        const badge = document.createElement("span");
-        badge.className = "badge";
-        badge.textContent = "Manual Target Active";
-        left.appendChild(badge);
+      const hasManual = selectedSet.has(pkg);
+      const hasAuto = autoEnabled && autoDetectedSet.has(pkg);
+      if (hasManual || hasAuto) {
+        const badges = document.createElement("div");
+        badges.className = "badges";
+        if (hasManual) {
+          const b1 = document.createElement("span");
+          b1.className = "badge";
+          b1.textContent = "Manual Target";
+          badges.appendChild(b1);
+        }
+        if (hasAuto) {
+          const b2 = document.createElement("span");
+          b2.className = "badge badge-auto";
+          b2.textContent = "Auto-Detected (libnpdcc.so)";
+          badges.appendChild(b2);
+        }
+        left.appendChild(badges);
       }
 
       const label = document.createElement("label");
       label.className = "switch";
       const input = document.createElement("input");
       input.type = "checkbox";
-      input.checked = selectedSet.has(pkg);
+      input.checked = hasManual;
       input.addEventListener("change", async () => {
         if (input.checked) selectedSet.add(pkg);
         else selectedSet.delete(pkg);
@@ -229,11 +251,29 @@
     }
   }
 
+  async function scanNpdccApps() {
+    const res = await execCmd(`
+      for line in $(pm list packages -3 -f 2>/dev/null | sed 's/^package://'); do
+        apk="\${line%=*}"
+        pkg="\${line##*=}"
+        dir="\${apk%/*}"
+        if tail -c 1048576 "$dir"/*.apk 2>/dev/null | grep -Fq "libnpdcc.so"; then
+          echo "$pkg"
+        fi
+      done
+    `);
+    res.stdout.split(/\r?\n/).forEach(line => {
+      const s = line.trim();
+      if (s) autoDetectedSet.add(s);
+    });
+    renderList();
+  }
+
   async function init() {
     const cfg = await execCmd(`cat ${MODDIR}/config.prop 2>/dev/null`);
-    const autoOn = !cfg.stdout.includes("auto_detect=0");
+    autoEnabled = !cfg.stdout.includes("auto_detect=0");
     const autoToggle = document.getElementById("autoToggle");
-    autoToggle.checked = autoOn;
+    autoToggle.checked = autoEnabled;
     autoToggle.addEventListener("change", () => saveAutoDetect(autoToggle.checked));
 
     const tgt = await execCmd(`cat ${MODDIR}/targets.txt 2>/dev/null`);
@@ -245,6 +285,7 @@
     const pkgs = await execCmd(`pm list packages -3 | sed 's/^package://' | sort`);
     allPackages = pkgs.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     renderList();
+    scanNpdccApps();
   }
 
   document.getElementById("searchBox").addEventListener("input", renderList);

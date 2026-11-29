@@ -4,11 +4,11 @@ CONFIG_FILE="$MODDIR/config.prop"
 TARGETS_FILE="$MODDIR/targets.txt"
 
 [ -f "$CONFIG_FILE" ] || echo "auto_detect=1" > "$CONFIG_FILE"
-[ -f "$TARGETS_FILE" ] || touch "$TARGETS_FILE"
+[ -f "$TARGETS_FILE" ] || printf "com.openai.chatgpt\n" > "$TARGETS_FILE"
 
-# Launch WebUI app if installed
+# 1. Launch KsuWebUI or MMRL WebUI if installed
 if pm path io.github.a13e300.ksuwebui >/dev/null 2>&1; then
-    echo "- Opening WebUI..."
+    echo "- Opening KsuWebUI..."
     am start -n io.github.a13e300.ksuwebui/.WebUIActivity -e id "art_final_patch" >/dev/null 2>&1 && exit 0
 fi
 
@@ -17,11 +17,11 @@ if pm path com.dergoogler.mmrl >/dev/null 2>&1; then
     am start -n com.dergoogler.mmrl/.ui.activity.webui.WebUIActivity -e MOD_ID "art_final_patch" >/dev/null 2>&1 && exit 0
 fi
 
-# Interactive Volume-Key Menu inside Magisk Action console
+# 2. Fallback Volume-Key Menu if no WebUI app is installed
 read_key() {
     while true; do
-        line=$(timeout 60 getevent -qlc 1 2>/dev/null)
-        [ -z "$line" ] && echo "TIMEOUT" && return
+        line=$(getevent -qlc 1 2>/dev/null)
+        [ -z "$line" ] && echo "ERR" && return
         case "$line" in
             *KEY_VOLUMEUP*DOWN*) echo "UP"; return ;;
             *KEY_VOLUMEDOWN*DOWN*) echo "DOWN"; return ;;
@@ -57,7 +57,7 @@ toggle_target() {
 }
 
 echo "=========================================="
-echo "  ART EnsureModifiable Patch v2.0"
+echo "  ART EnsureModifiable Patch v2.2"
 echo "=========================================="
 echo "Controls:"
 echo "  [Volume +] = Next option"
@@ -74,7 +74,7 @@ while true; do
     echo "[1] Auto-Detect (libnpdcc.so): $AUTO_LABEL"
     echo "    (Vol+ = Next | Vol- = Toggle)"
     key=$(read_key)
-    [ "$key" = "TIMEOUT" ] && echo "Timed out." && exit 0
+    [ "$key" = "ERR" ] && exit 0
     if [ "$key" = "DOWN" ]; then
         if [ "$AUTO" = "1" ]; then
             set_auto_detect 0
@@ -90,7 +90,7 @@ while true; do
     echo "[2] Select / Deselect Specific Apps"
     echo "    (Vol+ = Skip | Vol- = Browse Apps)"
     key=$(read_key)
-    [ "$key" = "TIMEOUT" ] && exit 0
+    [ "$key" = "ERR" ] && exit 0
     if [ "$key" = "DOWN" ]; then
         for pkg in $PACKAGES; do
             if is_targeted "$pkg"; then
@@ -100,7 +100,7 @@ while true; do
             fi
             echo "  $MARK $pkg  (Vol+ Next | Vol- Toggle)"
             k2=$(read_key)
-            [ "$k2" = "TIMEOUT" ] && exit 0
+            [ "$k2" = "ERR" ] && exit 0
             [ "$k2" = "DOWN" ] && toggle_target "$pkg"
         done
         echo "  -- End of app list --"
@@ -110,7 +110,7 @@ while true; do
     echo "[3] Save & Exit"
     echo "    (Vol+ = Loop Menu | Vol- = Exit)"
     key=$(read_key)
-    if [ "$key" = "DOWN" ] || [ "$key" = "TIMEOUT" ]; then
+    if [ "$key" = "DOWN" ] || [ "$key" = "ERR" ]; then
         echo "Saved! Changes apply immediately without reboot."
         exit 0
     fi

@@ -1,6 +1,6 @@
 id=art_final_patch
 name=ART EnsureModifiable Patch
-version=v2.0
-versionCode=20
+version=v2.2
+versionCode=22
 author=CustomPatch
-description=Safe per-app in-memory EnsureModifiable patch for Android 17. Supports automatic libnpdcc.so detection & visual app selection via Magisk Action/WebUI without affecting system or other apps.
+description=Stealth per-app in-memory EnsureModifiable patch for Android 17. Compatible with Shamiko, NoHello, and KsuWebUI.

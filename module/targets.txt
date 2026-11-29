@@ -1,2 +1,2 @@
-# Add one package name per line (optional when auto_detect=1)
+# Add one package name per line
 com.openai.chatgpt

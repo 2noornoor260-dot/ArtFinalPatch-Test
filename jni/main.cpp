@@ -68,16 +68,16 @@ static std::string trim_str(const std::string &s) {
     return s.substr(start, end - start);
 }
 
-static int open_mod_file(zygisk::Api *api, const char *filename, int flags, mode_t mode = 0) {
+static int open_mod_file(zygisk::Api *api, const char *filename, int flags) {
     int fd = -1;
     int dirfd = api->getModuleDir();
     if (dirfd >= 0) {
-        fd = (flags & O_CREAT) ? openat(dirfd, filename, flags, mode) : openat(dirfd, filename, flags);
+        fd = openat(dirfd, filename, flags);
         close(dirfd);
     }
     if (fd < 0) {
         std::string full = std::string(MOD_DIR_FALLBACK) + "/" + filename;
-        fd = (flags & O_CREAT) ? open(full.c_str(), flags, mode) : open(full.c_str(), flags);
+        fd = open(full.c_str(), flags);
     }
     return fd;
 }
@@ -134,6 +134,11 @@ static ModuleConfig load_config(zygisk::Api *api) {
 
 static bool is_blacklisted_package(const std::string &pkg) {
     static const char *kBlacklist[] = {
+        "android",
+        "com.android.systemui",
+        "com.android.settings",
+        "com.android.phone",
+        "com.android.providers.settings",
         "com.google.android.gms",
         "com.google.android.gsf",
         "com.android.vending",
@@ -161,8 +166,8 @@ static bool file_tail_contains_needle(const std::string &path, const char *needl
         return false;
     }
 
-    // Read up to the last 256 KB where the APK ZIP Central Directory resides
-    constexpr off_t kTailWindow = 256 * 1024;
+    // Read up to the last 1 MB where the APK ZIP Central Directory resides
+    constexpr off_t kTailWindow = 1024 * 1024;
     off_t read_len = (st.st_size < kTailWindow) ? st.st_size : kTailWindow;
     off_t offset = st.st_size - read_len;
 
@@ -179,6 +184,24 @@ static bool file_tail_contains_needle(const std::string &path, const char *needl
     return memmem(buf.data(), static_cast<size_t>(n), needle, needle_len) != nullptr;
 }
 
+static bool dir_apks_contain_npdcc(const std::string &app_dir) {
+    DIR *d = opendir(app_dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        size_t len = strlen(e->d_name);
+        if (len > 4 && strcmp(e->d_name + len - 4, ".apk") == 0) {
+            if (file_tail_contains_needle(app_dir + "/" + e->d_name, "libnpdcc.so", 11)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static bool is_npdcc_protected_app(const std::string &pkg) {
     DIR *dir = opendir("/data/app");
     if (!dir) return false;
@@ -190,7 +213,6 @@ static bool is_npdcc_protected_app(const std::string &pkg) {
         if (ent->d_name[0] == '.') continue;
         std::string entry_name(ent->d_name);
 
-        // Android 11+ randomized container directory: /data/app/~~xxxx==/<pkg>-yyyy==/
         if (entry_name.rfind("~~", 0) == 0) {
             std::string sub_path = std::string("/data/app/") + entry_name;
             DIR *sub_dir = opendir(sub_path.c_str());
@@ -198,9 +220,7 @@ static bool is_npdcc_protected_app(const std::string &pkg) {
             struct dirent *sub_ent;
             while ((sub_ent = readdir(sub_dir)) != nullptr) {
                 if (strncmp(sub_ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-                    std::string app_dir = sub_path + "/" + sub_ent->d_name;
-                    if (file_tail_contains_needle(app_dir + "/base.apk", "libnpdcc.so", 11) ||
-                        file_tail_contains_needle(app_dir + "/split_config.arm64_v8a.apk", "libnpdcc.so", 11)) {
+                    if (dir_apks_contain_npdcc(sub_path + "/" + sub_ent->d_name)) {
                         found = true;
                     }
                     break;
@@ -209,9 +229,7 @@ static bool is_npdcc_protected_app(const std::string &pkg) {
             closedir(sub_dir);
             if (found) break;
         } else if (strncmp(ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-            std::string app_dir = std::string("/data/app/") + entry_name;
-            if (file_tail_contains_needle(app_dir + "/base.apk", "libnpdcc.so", 11) ||
-                file_tail_contains_needle(app_dir + "/split_config.arm64_v8a.apk", "libnpdcc.so", 11)) {
+            if (dir_apks_contain_npdcc(std::string("/data/app/") + entry_name)) {
                 found = true;
             }
             break;
@@ -462,7 +480,7 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
     munmap(map, file_size);
 
     if (!matches.empty()) {
-        int cfd = open_mod_file(api, "cache.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int cfd = open_mod_file(api, "cache.txt", O_WRONLY | O_TRUNC);
         if (cfd >= 0) {
             std::ostringstream out_ss;
             out_ss << expected_key << "\n";
@@ -525,8 +543,7 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        // 1. Never touch system UIDs or processes on DenyList
-        if (!args->nice_name || args->uid < 10000 || (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)) {
+        if (!args->nice_name) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -546,7 +563,7 @@ public:
         size_t colon = full_proc.find(':');
         std::string base_pkg = (colon == std::string::npos) ? full_proc : full_proc.substr(0, colon);
 
-        // 2. Never touch Google Play Services, WebView, or root managers
+        // 1. Never touch critical system or Google/root packages
         if (is_blacklisted_package(base_pkg)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -568,7 +585,7 @@ public:
             }
         }
 
-        // 3. Immediately unload module from all other apps so nothing is affected
+        // 2. Unload immediately from all other apps
         if (!match_reason) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -577,12 +594,14 @@ public:
         uintptr_t base = get_module_base(LIBART_PATH);
         if (base == 0) {
             LOGE("Could not find libart.so base for %s", full_proc.c_str());
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
         auto offsets = find_ensure_modifiable_offsets(api_, LIBART_PATH);
         if (offsets.empty()) {
             LOGE("No EnsureModifiable symbols found for %s", full_proc.c_str());
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
@@ -596,6 +615,9 @@ public:
         if (patched > 0) {
             LOGI("Applied %d EnsureModifiable patch(es) to %s (%s)", patched, full_proc.c_str(), match_reason);
         }
+
+        // 3. Unload module library after inline patch so Shamiko/NoHello see zero Zygisk footprint
+        api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
 
 private:
