@@ -4,7 +4,7 @@ CONFIG_FILE="$MODDIR/config.prop"
 TARGETS_FILE="$MODDIR/targets.txt"
 
 [ -f "$CONFIG_FILE" ] || echo "auto_detect=1" > "$CONFIG_FILE"
-[ -f "$TARGETS_FILE" ] || printf "com.openai.chatgpt\n" > "$TARGETS_FILE"
+[ -f "$TARGETS_FILE" ] || touch "$TARGETS_FILE"
 
 # 1. Launch KsuWebUI or MMRL WebUI if installed
 if pm path io.github.a13e300.ksuwebui >/dev/null 2>&1; then
@@ -37,6 +37,7 @@ get_auto_detect() {
 set_auto_detect() {
     echo "auto_detect=$1" > "$CONFIG_FILE"
     chmod 0644 "$CONFIG_FILE"
+    chcon u:object_r:system_file:s0 "$CONFIG_FILE" 2>/dev/null || true
 }
 
 is_targeted() {
@@ -54,34 +55,33 @@ toggle_target() {
         echo "  -> Added: $pkg"
     fi
     chmod 0644 "$TARGETS_FILE"
+    chcon u:object_r:system_file:s0 "$TARGETS_FILE" 2>/dev/null || true
 }
 
 echo "=========================================="
-echo "  ART EnsureModifiable Patch v2.2"
+echo "  ART EnsureModifiable Patch v2.4"
 echo "=========================================="
-echo "Controls:"
-echo "  [Volume +] = Next option"
-echo "  [Volume -] = Select / Toggle"
+echo "  [Volume +] = Next | [Volume -] = Toggle"
 echo "=========================================="
 
 PACKAGES=$(pm list packages -3 2>/dev/null | sed 's/^package://' | sort)
 
 while true; do
     AUTO=$(get_auto_detect)
-    [ "$AUTO" = "1" ] && AUTO_LABEL="ON (Recommended)" || AUTO_LABEL="OFF (Manual only)"
+    [ "$AUTO" = "1" ] && AUTO_LABEL="ON (Smart)" || AUTO_LABEL="OFF (Manual only)"
 
     echo ""
-    echo "[1] Auto-Detect (libnpdcc.so): $AUTO_LABEL"
+    echo "[1] Smart Auto-Detect: $AUTO_LABEL"
     echo "    (Vol+ = Next | Vol- = Toggle)"
     key=$(read_key)
     [ "$key" = "ERR" ] && exit 0
     if [ "$key" = "DOWN" ]; then
         if [ "$AUTO" = "1" ]; then
             set_auto_detect 0
-            echo "  -> Auto-Detect set to OFF"
+            echo "  -> Smart Auto-Detect set to OFF"
         else
             set_auto_detect 1
-            echo "  -> Auto-Detect set to ON"
+            echo "  -> Smart Auto-Detect set to ON"
         fi
         continue
     fi
@@ -108,7 +108,7 @@ while true; do
 
     echo ""
     echo "[3] Save & Exit"
-    echo "    (Vol+ = Loop Menu | Vol- = Exit)"
+    echo "    (Vol+ = Loop | Vol- = Exit)"
     key=$(read_key)
     if [ "$key" = "DOWN" ] || [ "$key" = "ERR" ]; then
         echo "Saved! Changes apply immediately without reboot."

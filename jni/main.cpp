@@ -82,9 +82,13 @@ static int open_mod_file(zygisk::Api *api, const char *filename, int flags) {
     return fd;
 }
 
-static std::string read_file_from_mod(zygisk::Api *api, const char *filename) {
+static std::string read_file_from_mod(zygisk::Api *api, const char *filename, bool *opened_ok = nullptr) {
     int fd = open_mod_file(api, filename, O_RDONLY);
-    if (fd < 0) return "";
+    if (fd < 0) {
+        if (opened_ok) *opened_ok = false;
+        return "";
+    }
+    if (opened_ok) *opened_ok = true;
     std::string out;
     char buf[1024];
     ssize_t n;
@@ -117,7 +121,11 @@ static ModuleConfig load_config(zygisk::Api *api) {
         }
     }
 
-    std::string targets_raw = read_file_from_mod(api, "targets.txt");
+    bool targets_opened = false;
+    std::string targets_raw = read_file_from_mod(api, "targets.txt", &targets_opened);
+    if (!targets_opened) {
+        LOGE("Warning: failed to open targets.txt (errno=%d: %s)", errno, strerror(errno));
+    }
     if (!targets_raw.empty()) {
         std::istringstream iss(targets_raw);
         std::string line;
@@ -156,7 +164,24 @@ static bool is_blacklisted_package(const std::string &pkg) {
     return false;
 }
 
-static bool file_tail_contains_needle(const std::string &path, const char *needle, size_t needle_len) {
+static bool buffer_has_packer_signature(const uint8_t *buf, size_t len) {
+    static const char *kSignatures[] = {
+        "libnpdcc",
+        "libexec.so",
+        "libexecmain.so",
+        "libDexHelper.so",
+        "libjiagu",
+        "libsecmain.so"
+    };
+    for (const char *sig : kSignatures) {
+        if (memmem(buf, len, sig, strlen(sig)) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool file_tail_has_packer(const std::string &path) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
 
@@ -181,10 +206,10 @@ static bool file_tail_contains_needle(const std::string &path, const char *needl
     close(fd);
     if (n <= 0) return false;
 
-    return memmem(buf.data(), static_cast<size_t>(n), needle, needle_len) != nullptr;
+    return buffer_has_packer_signature(buf.data(), static_cast<size_t>(n));
 }
 
-static bool dir_apks_contain_npdcc(const std::string &app_dir) {
+static bool dir_apks_have_packer(const std::string &app_dir) {
     DIR *d = opendir(app_dir.c_str());
     if (!d) return false;
     bool found = false;
@@ -192,7 +217,7 @@ static bool dir_apks_contain_npdcc(const std::string &app_dir) {
     while ((e = readdir(d)) != nullptr) {
         size_t len = strlen(e->d_name);
         if (len > 4 && strcmp(e->d_name + len - 4, ".apk") == 0) {
-            if (file_tail_contains_needle(app_dir + "/" + e->d_name, "libnpdcc.so", 11)) {
+            if (file_tail_has_packer(app_dir + "/" + e->d_name)) {
                 found = true;
                 break;
             }
@@ -202,7 +227,7 @@ static bool dir_apks_contain_npdcc(const std::string &app_dir) {
     return found;
 }
 
-static bool is_npdcc_protected_app(const std::string &pkg) {
+static bool is_auto_detected_protected_app(const std::string &pkg) {
     DIR *dir = opendir("/data/app");
     if (!dir) return false;
 
@@ -220,7 +245,7 @@ static bool is_npdcc_protected_app(const std::string &pkg) {
             struct dirent *sub_ent;
             while ((sub_ent = readdir(sub_dir)) != nullptr) {
                 if (strncmp(sub_ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-                    if (dir_apks_contain_npdcc(sub_path + "/" + sub_ent->d_name)) {
+                    if (dir_apks_have_packer(sub_path + "/" + sub_ent->d_name)) {
                         found = true;
                     }
                     break;
@@ -229,7 +254,7 @@ static bool is_npdcc_protected_app(const std::string &pkg) {
             closedir(sub_dir);
             if (found) break;
         } else if (strncmp(ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-            if (dir_apks_contain_npdcc(std::string("/data/app/") + entry_name)) {
+            if (dir_apks_have_packer(std::string("/data/app/") + entry_name)) {
                 found = true;
             }
             break;
@@ -398,7 +423,6 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
            << static_cast<long long>(st.st_mtime);
     std::string expected_key = key_ss.str();
 
-    // 1. Try fast cache first
     std::string cache_raw = read_file_from_mod(api, "cache.txt");
     if (!cache_raw.empty()) {
         std::istringstream iss(cache_raw);
@@ -423,7 +447,6 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
         }
     }
 
-    // 2. Cache miss -> resolve from libart.so (.gnu_debugdata) and save cache
     int fd = open(elf_path, O_RDONLY);
     if (fd < 0) {
         LOGE("Failed to open %s: %s", elf_path, strerror(errno));
@@ -543,7 +566,8 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        if (!args->nice_name) {
+        // 1. Never touch system UIDs (< 10000)
+        if (!args->nice_name || args->uid < 10000) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -563,7 +587,7 @@ public:
         size_t colon = full_proc.find(':');
         std::string base_pkg = (colon == std::string::npos) ? full_proc : full_proc.substr(0, colon);
 
-        // 1. Never touch critical system or Google/root packages
+        // 2. Never touch critical system, Google, or root packages
         if (is_blacklisted_package(base_pkg)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -580,12 +604,12 @@ public:
         }
 
         if (!match_reason && cfg.auto_detect) {
-            if (is_npdcc_protected_app(base_pkg)) {
-                match_reason = "auto-detected libnpdcc.so";
+            if (is_auto_detected_protected_app(base_pkg)) {
+                match_reason = "smart auto-detected";
             }
         }
 
-        // 2. Unload immediately from all other apps
+        // 3. Unload immediately from all normal apps so nothing is affected
         if (!match_reason) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -616,7 +640,7 @@ public:
             LOGI("Applied %d EnsureModifiable patch(es) to %s (%s)", patched, full_proc.c_str(), match_reason);
         }
 
-        // 3. Unload module library after inline patch so Shamiko/NoHello see zero Zygisk footprint
+        // 4. Unload module library after inline patch for Shamiko/NoHello stealth
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
 

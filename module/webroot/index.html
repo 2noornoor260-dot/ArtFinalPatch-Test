@@ -76,9 +76,14 @@
     color: var(--text);
     font-size: 14px;
     outline: none;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .search:focus { border-color: var(--blue); }
+  .hint {
+    font-size: 12px;
+    color: var(--sub);
+    margin: 0 2px 10px;
+  }
   .app-item {
     display: flex;
     align-items: center;
@@ -124,13 +129,13 @@
 </head>
 <body>
   <h1>ART EnsureModifiable Patch</h1>
-  <div class="subtitle">Stealth per-app patch • Compatible with Shamiko &amp; NoHello</div>
+  <div class="subtitle">Smart per-app protection • Normal &amp; system apps untouched</div>
 
   <div class="card">
     <div class="row">
       <div>
-        <div class="title">Auto-Detect Protected Apps</div>
-        <div class="desc">Automatically patches apps containing <code>libnpdcc.so</code> while leaving system and normal apps untouched.</div>
+        <div class="title">Smart Auto-Detect</div>
+        <div class="desc">Automatically patches only apps with DEX-to-C / static-field packers (<code>libnpdcc*</code>, etc.). Normal apps are never touched.</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="autoToggle" checked>
@@ -139,7 +144,8 @@
     </div>
   </div>
 
-  <input type="text" id="searchBox" class="search" placeholder="Search package name (e.g. com.openai.chatgpt)...">
+  <input type="text" id="searchBox" class="search" placeholder="Search package name...">
+  <div class="hint">Toggle ON any additional app you want to patch manually:</div>
   <div id="appList"></div>
   <div id="toast" class="toast">Saved</div>
 
@@ -175,15 +181,15 @@
   async function saveTargets() {
     const lines = ["# Managed by ART EnsureModifiable WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
     const b64 = btoa(lines);
-    await execCmd(`echo '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt`);
+    await execCmd(`echo '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt && chcon u:object_r:system_file:s0 ${MODDIR}/targets.txt 2>/dev/null || true`);
     showToast("Saved (takes effect immediately)");
   }
 
   async function saveAutoDetect(enabled) {
     autoEnabled = enabled;
     const val = enabled ? "1" : "0";
-    await execCmd(`echo 'auto_detect=${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop`);
-    showToast(`Auto-Detect ${enabled ? "Enabled" : "Disabled"}`);
+    await execCmd(`echo 'auto_detect=${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop && chcon u:object_r:system_file:s0 ${MODDIR}/config.prop 2>/dev/null || true`);
+    showToast(`Smart Auto-Detect ${enabled ? "Enabled" : "Disabled"}`);
     renderList();
   }
 
@@ -223,7 +229,7 @@
         if (hasAuto) {
           const b2 = document.createElement("span");
           b2.className = "badge badge-auto";
-          b2.textContent = "Auto-Detected (libnpdcc.so)";
+          b2.textContent = "Smart Auto-Detected";
           badges.appendChild(b2);
         }
         left.appendChild(badges);
@@ -251,13 +257,13 @@
     }
   }
 
-  async function scanNpdccApps() {
+  async function scanProtectedApps() {
     const res = await execCmd(`
       for line in $(pm list packages -3 -f 2>/dev/null | sed 's/^package://'); do
         apk="\${line%=*}"
         pkg="\${line##*=}"
         dir="\${apk%/*}"
-        if tail -c 1048576 "$dir"/*.apk 2>/dev/null | grep -Fq "libnpdcc.so"; then
+        if tail -c 1048576 "$dir"/*.apk 2>/dev/null | grep -Eq "libnpdcc|libexec\.so|libexecmain\.so|libDexHelper\.so|libjiagu|libsecmain\.so"; then
           echo "$pkg"
         fi
       done
@@ -285,7 +291,7 @@
     const pkgs = await execCmd(`pm list packages -3 | sed 's/^package://' | sort`);
     allPackages = pkgs.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     renderList();
-    scanNpdccApps();
+    scanProtectedApps();
   }
 
   document.getElementById("searchBox").addEventListener("input", renderList);

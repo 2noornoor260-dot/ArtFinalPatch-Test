@@ -1,6 +1,6 @@
 id=art_final_patch
 name=ART EnsureModifiable Patch
-version=v2.2
-versionCode=22
+version=v2.4
+versionCode=24
 author=CustomPatch
-description=Stealth per-app in-memory EnsureModifiable patch for Android 17. Compatible with Shamiko, NoHello, and KsuWebUI.
+description=Smart per-app EnsureModifiable patch for Android 17. Auto-detects protected apps & supports manual selection via KsuWebUI without touching normal or system apps.
