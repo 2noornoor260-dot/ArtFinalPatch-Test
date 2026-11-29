@@ -1,0 +1,6 @@
+id=art_final_patch_test
+name=ART EnsureModifiable Single-App Patch (Test)
+version=v1.0-test
+versionCode=1
+author=CustomTest
+description=Temporary single-app in-memory patch for EnsureModifiable on Android 17. Safe and reversible.

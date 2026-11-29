@@ -1,0 +1,29 @@
+name: Build Single-App Zygisk Test Module
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build native Zygisk library with NDK
+        run: |
+          $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+
+      - name: Package Magisk Module ZIP
+        run: |
+          mkdir -p out/zygisk
+          cp module/module.prop out/
+          cp libs/arm64-v8a/libart_final_patch.so out/zygisk/arm64-v8a.so
+          cd out && zip -r ../ArtFinalPatch-Test.zip .
+
+      - name: Upload Module ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArtFinalPatch-Test
+          path: ArtFinalPatch-Test.zip
