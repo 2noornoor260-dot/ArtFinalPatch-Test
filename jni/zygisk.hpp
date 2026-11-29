@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <jni.h>
+#include <sys/types.h>
 
 #define ZYGISK_API_VERSION 4
 
@@ -63,45 +65,70 @@ enum StateFlag : uint32_t {
     PROCESS_ON_DENYLIST = (1u << 1),
 };
 
-struct Api {
-    long *impl;
-    template <class T>
-    void hookJniNativeMethods(JNIEnv *env, const char *className, T *methods, int numMethods);
-    void pltHookRegister(dev_t dev, ino_t inode, const char *symbol, void *newFunc, void **oldFunc);
-    bool pltHookCommit();
-    int connectCompanion();
-    int getModuleDir();
-    void setOption(Option opt);
-    uint32_t getFlags();
-    bool exemptFd(int fd);
+namespace internal {
 
-    struct Abi {
-        long api_version;
-        void *impl;
-        void (*registerModule)(Api *, ModuleBase *);
-        void (*hookJniNativeMethods)(JNIEnv *, const char *, JNINativeMethod *, int);
-        void (*pltHookRegister)(dev_t, ino_t, const char *, void *, void **);
-        bool (*pltHookCommit)();
-        int (*connectCompanion)(void *);
-        int (*getModuleDir)(void *);
-        void (*setOption)(void *, Option);
-        uint32_t (*getFlags)(void *);
-        bool (*exemptFd)(void *, int);
-    };
+struct module_abi {
+    long api_version;
+    ModuleBase *impl;
+
+    void (*preAppSpecialize)(ModuleBase *, AppSpecializeArgs *);
+    void (*postAppSpecialize)(ModuleBase *, const AppSpecializeArgs *);
+    void (*preServerSpecialize)(ModuleBase *, ServerSpecializeArgs *);
+    void (*postServerSpecialize)(ModuleBase *, const ServerSpecializeArgs *);
+
+    explicit module_abi(ModuleBase *module) : api_version(ZYGISK_API_VERSION), impl(module) {
+        preAppSpecialize = [](auto self, auto args) { self->preAppSpecialize(args); };
+        postAppSpecialize = [](auto self, auto args) { self->postAppSpecialize(args); };
+        preServerSpecialize = [](auto self, auto args) { self->preServerSpecialize(args); };
+        postServerSpecialize = [](auto self, auto args) { self->postServerSpecialize(args); };
+    }
 };
 
-inline void Api::setOption(Option opt) {
-    reinterpret_cast<Abi *>(impl)->setOption(impl, opt);
-}
+struct api_table {
+    void *impl;
+    bool (*registerModule)(api_table *, module_abi *);
 
-#define REGISTER_ZYGISK_MODULE(clazz) \
-void zygisk_module_entry(void *api, void *env) { \
-    static clazz module; \
-    static zygisk::Api api_table; \
-    api_table.impl = reinterpret_cast<long *>(api); \
-    reinterpret_cast<zygisk::Api::Abi *>(api)->registerModule(&api_table, &module); \
-}
+    void (*hookJniNativeMethods)(JNIEnv *, const char *, JNINativeMethod *, int);
+    void (*pltHookRegister)(dev_t, ino_t, const char *, void *, void **);
+    bool (*pltHookCommit)();
+    int (*connectCompanion)(void *);
+    void (*setOption)(void *, Option);
+    int (*getModuleDir)(void *);
+    uint32_t (*getFlags)(void *);
+    bool (*exemptFd)(void *, int);
+};
+
+} // namespace internal
+
+struct Api {
+    void hookJniNativeMethods(JNIEnv *env, const char *className, JNINativeMethod *methods, int numMethods) {
+        tbl->hookJniNativeMethods(env, className, methods, numMethods);
+    }
+    void pltHookRegister(dev_t dev, ino_t inode, const char *symbol, void *newFunc, void **oldFunc) {
+        tbl->pltHookRegister(dev, inode, symbol, newFunc, oldFunc);
+    }
+    bool pltHookCommit() {
+        return tbl->pltHookCommit();
+    }
+    int connectCompanion() {
+        return tbl->connectCompanion(tbl->impl);
+    }
+    void setOption(Option opt) {
+        tbl->setOption(tbl->impl, opt);
+    }
+    int getModuleDir() {
+        return tbl->getModuleDir(tbl->impl);
+    }
+    uint32_t getFlags() {
+        return tbl->getFlags(tbl->impl);
+    }
+    bool exemptFd(int fd) {
+        return tbl->exemptFd(tbl->impl, fd);
+    }
+
+    internal::api_table *tbl = nullptr;
+};
 
 } // namespace zygisk
 
-extern "C" [[gnu::visibility("default")]] void zygisk_module_entry(void *api, void *env);
+#define REGISTER_ZYGISK_MODULE(clazz) extern "C" [[gnu::visibility("default")]] void zygisk_module_entry(void *api, void *env) {     static clazz module;     static zygisk::internal::module_abi abi(&module);     static zygisk::Api api_obj;     auto *tbl = reinterpret_cast<zygisk::internal::api_table *>(api);     api_obj.tbl = tbl;     if (tbl && tbl->registerModule && tbl->registerModule(tbl, &abi)) {         module.onLoad(&api_obj, reinterpret_cast<JNIEnv *>(env));     } }
