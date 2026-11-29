@@ -1,6 +1,6 @@
 id=art_final_patch
 name=ART EnsureModifiable Patch
-version=v2.4
-versionCode=24
+version=v2.5
+versionCode=25
 author=CustomPatch
-description=Smart per-app EnsureModifiable patch for Android 17. Auto-detects protected apps & supports manual selection via KsuWebUI without touching normal or system apps.
+description=Fast, lightweight per-app EnsureModifiable patch for Android 17. Instant KsuWebUI loading, smart auto-detection, and Shamiko/NoHello stealth.

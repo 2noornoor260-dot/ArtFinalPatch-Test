@@ -51,7 +51,7 @@
     inset: 0;
     background: #2c2c30;
     border-radius: 28px;
-    transition: 0.2s;
+    transition: 0.15s;
     cursor: pointer;
   }
   .slider:before {
@@ -63,7 +63,7 @@
     bottom: 3px;
     background: #fff;
     border-radius: 50%;
-    transition: 0.2s;
+    transition: 0.15s;
   }
   input:checked + .slider { background: var(--accent); }
   input:checked + .slider:before { transform: translateX(20px); }
@@ -109,6 +109,12 @@
     background: rgba(10, 132, 255, 0.16);
     color: #5ac8fa;
   }
+  .empty {
+    text-align: center;
+    color: var(--sub);
+    font-size: 13px;
+    padding: 24px 12px;
+  }
   .toast {
     position: fixed;
     bottom: 20px;
@@ -145,7 +151,7 @@
   </div>
 
   <input type="text" id="searchBox" class="search" placeholder="Search package name...">
-  <div class="hint">Toggle ON any additional app you want to patch manually:</div>
+  <div class="hint" id="hintText">Loading installed apps...</div>
   <div id="appList"></div>
   <div id="toast" class="toast">Saved</div>
 
@@ -155,18 +161,21 @@
   let selectedSet = new Set();
   let autoDetectedSet = new Set();
   let autoEnabled = true;
+  let toastTimer = null;
+  let writeChain = Promise.resolve();
 
   function showToast(msg) {
     const t = document.getElementById("toast");
     t.textContent = msg;
     t.classList.add("show");
-    setTimeout(() => t.classList.remove("show"), 1500);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 1400);
   }
 
   function execCmd(cmd) {
     return new Promise((resolve) => {
       if (typeof ksu !== "undefined" && ksu.exec) {
-        const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+        const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
         window[cb] = (code, stdout, stderr) => {
           delete window[cb];
           resolve({ code, stdout: stdout || "", stderr: stderr || "" });
@@ -178,25 +187,37 @@
     });
   }
 
-  async function saveTargets() {
-    const lines = ["# Managed by ART EnsureModifiable WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
-    const b64 = btoa(lines);
-    await execCmd(`echo '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt && chcon u:object_r:system_file:s0 ${MODDIR}/targets.txt 2>/dev/null || true`);
-    showToast("Saved (takes effect immediately)");
+  function enqueueWrite(cmd, msg) {
+    writeChain = writeChain.then(async () => {
+      await execCmd(cmd);
+      showToast(msg);
+    });
   }
 
-  async function saveAutoDetect(enabled) {
+  function saveTargets() {
+    const lines = ["# Managed by ART EnsureModifiable WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
+    const b64 = btoa(lines);
+    enqueueWrite(
+      `printf '%s' '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt && chcon u:object_r:system_file:s0 ${MODDIR}/targets.txt 2>/dev/null || true`,
+      "Saved (instant effect)"
+    );
+  }
+
+  function saveAutoDetect(enabled) {
     autoEnabled = enabled;
     const val = enabled ? "1" : "0";
-    await execCmd(`echo 'auto_detect=${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop && chcon u:object_r:system_file:s0 ${MODDIR}/config.prop 2>/dev/null || true`);
-    showToast(`Smart Auto-Detect ${enabled ? "Enabled" : "Disabled"}`);
     renderList();
+    enqueueWrite(
+      `printf 'auto_detect=%s\n' '${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop && chcon u:object_r:system_file:s0 ${MODDIR}/config.prop 2>/dev/null || true`,
+      `Smart Auto-Detect ${enabled ? "Enabled" : "Disabled"}`
+    );
   }
 
   function renderList() {
     const q = document.getElementById("searchBox").value.trim().toLowerCase();
     const container = document.getElementById("appList");
-    container.innerHTML = "";
+    const hint = document.getElementById("hintText");
+    hint.textContent = `Toggle ON any app to patch manually (${allPackages.length} user apps):`;
 
     const filtered = allPackages.filter(p => !q || p.toLowerCase().includes(q));
     filtered.sort((a, b) => {
@@ -205,6 +226,12 @@
       return aActive - bActive || a.localeCompare(b);
     });
 
+    if (filtered.length === 0) {
+      container.innerHTML = `<div class="empty">No matching user apps found</div>`;
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
     for (const pkg of filtered) {
       const item = document.createElement("div");
       item.className = "app-item";
@@ -240,10 +267,10 @@
       const input = document.createElement("input");
       input.type = "checkbox";
       input.checked = hasManual;
-      input.addEventListener("change", async () => {
+      input.addEventListener("change", () => {
         if (input.checked) selectedSet.add(pkg);
         else selectedSet.delete(pkg);
-        await saveTargets();
+        saveTargets();
         renderList();
       });
       const slider = document.createElement("span");
@@ -253,45 +280,62 @@
 
       item.appendChild(left);
       item.appendChild(label);
-      container.appendChild(item);
+      frag.appendChild(item);
     }
+
+    container.innerHTML = "";
+    container.appendChild(frag);
   }
 
-  async function scanProtectedApps() {
-    const res = await execCmd(`
-      for line in $(pm list packages -3 -f 2>/dev/null | sed 's/^package://'); do
-        apk="\${line%=*}"
-        pkg="\${line##*=}"
-        dir="\${apk%/*}"
-        if tail -c 1048576 "$dir"/*.apk 2>/dev/null | grep -Eq "libnpdcc|libexec\.so|libexecmain\.so|libDexHelper\.so|libjiagu|libsecmain\.so"; then
-          echo "$pkg"
-        fi
-      done
-    `);
-    res.stdout.split(/\r?\n/).forEach(line => {
-      const s = line.trim();
-      if (s) autoDetectedSet.add(s);
-    });
-    renderList();
+  function parsePackagesList(raw) {
+    const pkgSet = new Set([...selectedSet, ...autoDetectedSet]);
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 5) continue;
+      const pkg = parts[0];
+      const uid = parseInt(parts[1], 10);
+      const seinfo = parts[4] || "";
+      if (uid >= 10000 && uid <= 19999 && seinfo.startsWith("default")) {
+        pkgSet.add(pkg);
+      }
+    }
+    return Array.from(pkgSet).sort();
   }
 
   async function init() {
-    const cfg = await execCmd(`cat ${MODDIR}/config.prop 2>/dev/null`);
-    autoEnabled = !cfg.stdout.includes("auto_detect=0");
     const autoToggle = document.getElementById("autoToggle");
-    autoToggle.checked = autoEnabled;
     autoToggle.addEventListener("change", () => saveAutoDetect(autoToggle.checked));
 
-    const tgt = await execCmd(`cat ${MODDIR}/targets.txt 2>/dev/null`);
-    tgt.stdout.split(/\r?\n/).forEach(line => {
+    // Single fast command reading plain text files (< 15ms, zero app_process overhead)
+    const res = await execCmd(
+      `printf '===CFG===\n'; cat ${MODDIR}/config.prop 2>/dev/null; ` +
+      `printf '\n===TGT===\n'; cat ${MODDIR}/targets.txt 2>/dev/null; ` +
+      `printf '\n===DET===\n'; cat ${MODDIR}/detected.txt 2>/dev/null; ` +
+      `printf '\n===PKGS===\n'; cat /data/system/packages.list 2>/dev/null`
+    );
+
+    const text = res.stdout;
+    const cfgPart = (text.split("===CFG===")[1] || "").split("===TGT===")[0] || "";
+    const tgtPart = (text.split("===TGT===")[1] || "").split("===DET===")[0] || "";
+    const detPart = (text.split("===DET===")[1] || "").split("===PKGS===")[0] || "";
+    const pkgsPart = text.split("===PKGS===")[1] || "";
+
+    autoEnabled = !cfgPart.includes("auto_detect=0");
+    autoToggle.checked = autoEnabled;
+
+    tgtPart.split(/\r?\n/).forEach(line => {
       const s = line.trim();
       if (s && !s.startsWith("#")) selectedSet.add(s);
     });
 
-    const pkgs = await execCmd(`pm list packages -3 | sed 's/^package://' | sort`);
-    allPackages = pkgs.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    detPart.split(/\r?\n/).forEach(line => {
+      const s = line.trim();
+      if (s && !s.startsWith("#")) autoDetectedSet.add(s);
+    });
+
+    allPackages = parsePackagesList(pkgsPart);
     renderList();
-    scanProtectedApps();
   }
 
   document.getElementById("searchBox").addEventListener("input", renderList);

@@ -99,6 +99,25 @@ static std::string read_file_from_mod(zygisk::Api *api, const char *filename, bo
     return out;
 }
 
+static void record_auto_detected_pkg(zygisk::Api *api, const std::string &pkg) {
+    std::string raw = read_file_from_mod(api, "detected.txt");
+    if (!raw.empty()) {
+        std::istringstream iss(raw);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (trim_str(line) == pkg) {
+                return;
+            }
+        }
+    }
+    int fd = open_mod_file(api, "detected.txt", O_WRONLY | O_APPEND);
+    if (fd >= 0) {
+        std::string entry = pkg + "\n";
+        write(fd, entry.data(), entry.size());
+        close(fd);
+    }
+}
+
 struct ModuleConfig {
     bool auto_detect = true;
     std::vector<std::string> targets;
@@ -191,7 +210,6 @@ static bool file_tail_has_packer(const std::string &path) {
         return false;
     }
 
-    // Read up to the last 1 MB where the APK ZIP Central Directory resides
     constexpr off_t kTailWindow = 1024 * 1024;
     off_t read_len = (st.st_size < kTailWindow) ? st.st_size : kTailWindow;
     off_t offset = st.st_size - read_len;
@@ -595,6 +613,7 @@ public:
 
         ModuleConfig cfg = load_config(api_);
         const char *match_reason = nullptr;
+        bool was_auto_detected = false;
 
         for (const auto &t : cfg.targets) {
             if (t == base_pkg) {
@@ -606,6 +625,7 @@ public:
         if (!match_reason && cfg.auto_detect) {
             if (is_auto_detected_protected_app(base_pkg)) {
                 match_reason = "smart auto-detected";
+                was_auto_detected = true;
             }
         }
 
@@ -613,6 +633,10 @@ public:
         if (!match_reason) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
+        }
+
+        if (was_auto_detected) {
+            record_auto_detected_pkg(api_, base_pkg);
         }
 
         uintptr_t base = get_module_base(LIBART_PATH);

@@ -59,12 +59,13 @@ toggle_target() {
 }
 
 echo "=========================================="
-echo "  ART EnsureModifiable Patch v2.4"
+echo "  ART EnsureModifiable Patch v2.5"
 echo "=========================================="
 echo "  [Volume +] = Next | [Volume -] = Toggle"
 echo "=========================================="
 
-PACKAGES=$(pm list packages -3 2>/dev/null | sed 's/^package://' | sort)
+PACKAGES=$(awk '$2 >= 10000 && $2 <= 19999 && $5 ~ /^default/ {print $1}' /data/system/packages.list 2>/dev/null | sort)
+[ -z "$PACKAGES" ] && PACKAGES=$(pm list packages -3 2>/dev/null | sed 's/^package://' | sort)
 
 while true; do
     AUTO=$(get_auto_detect)

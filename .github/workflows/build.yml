@@ -1,4 +1,4 @@
-name: Build ART EnsureModifiable Patch v2.4
+name: Build ART EnsureModifiable Patch v2.5
 
 on:
   push:
@@ -21,15 +21,16 @@ jobs:
           cp module/module.prop out/
           cp module/config.prop out/
           cp module/targets.txt out/
+          cp module/detected.txt out/
           cp module/cache.txt out/
           cp module/customize.sh out/
           cp module/action.sh out/
           cp module/webroot/index.html out/webroot/
           cp libs/arm64-v8a/libart_final_patch.so out/zygisk/arm64-v8a.so
-          cd out && zip -r ../ArtFinalPatch-v2.4.zip .
+          cd out && zip -r ../ArtFinalPatch-v2.5.zip .
 
       - name: Upload Module ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: ArtFinalPatch-v2.4
-          path: ArtFinalPatch-v2.4.zip
+          name: ArtFinalPatch-v2.5
+          path: ArtFinalPatch-v2.5.zip
