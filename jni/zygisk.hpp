@@ -75,7 +75,6 @@ struct Api {
     uint32_t getFlags();
     bool exemptFd(int fd);
 
-private:
     struct Abi {
         long api_version;
         void *impl;
