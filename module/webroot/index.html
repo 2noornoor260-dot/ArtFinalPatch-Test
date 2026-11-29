@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ART EnsureModifiable Patch</title>
+<style>
+  :root {
+    --bg: #000000;
+    --card: #121214;
+    --border: #242428;
+    --text: #f5f5f7;
+    --sub: #8e8e93;
+    --accent: #30d158;
+    --blue: #0a84ff;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  h1 { font-size: 20px; font-weight: 700; margin: 4px 0 4px; }
+  .subtitle { font-size: 13px; color: var(--sub); margin-bottom: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .title { font-size: 15px; font-weight: 600; }
+  .desc { font-size: 12px; color: var(--sub); margin-top: 3px; line-height: 1.4; }
+  .switch {
+    position: relative;
+    width: 48px;
+    height: 28px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: #2c2c30;
+    border-radius: 28px;
+    transition: 0.2s;
+    cursor: pointer;
+  }
+  .slider:before {
+    content: "";
+    position: absolute;
+    height: 22px;
+    width: 22px;
+    left: 3px;
+    bottom: 3px;
+    background: #fff;
+    border-radius: 50%;
+    transition: 0.2s;
+  }
+  input:checked + .slider { background: var(--accent); }
+  input:checked + .slider:before { transform: translateX(20px); }
+  .search {
+    width: 100%;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 11px 14px;
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+    margin-bottom: 12px;
+  }
+  .search:focus { border-color: var(--blue); }
+  .app-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 14px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    margin-bottom: 8px;
+  }
+  .pkg { font-size: 13.5px; font-weight: 500; word-break: break-all; }
+  .badge {
+    display: inline-block;
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(48, 209, 88, 0.15);
+    color: var(--accent);
+    margin-top: 4px;
+  }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #1c1c1e;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 9px 16px;
+    border-radius: 20px;
+    font-size: 13px;
+    opacity: 0;
+    transition: opacity 0.2s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <h1>ART EnsureModifiable Patch</h1>
+  <div class="subtitle">Isolated per-app runtime patch • No reboot required</div>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <div class="title">Auto-Detect Protected Apps</div>
+        <div class="desc">Automatically patches apps containing <code>libnpdcc.so</code> while leaving system and normal apps completely untouched.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="autoToggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
+  <input type="text" id="searchBox" class="search" placeholder="Search package name (e.g. com.openai.chatgpt)...">
+  <div id="appList"></div>
+  <div id="toast" class="toast">Saved</div>
+
+<script>
+  const MODDIR = "/data/adb/modules/art_final_patch";
+  let allPackages = [];
+  let selectedSet = new Set();
+
+  function showToast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    setTimeout(() => t.classList.remove("show"), 1500);
+  }
+
+  function execCmd(cmd) {
+    return new Promise((resolve) => {
+      if (typeof ksu !== "undefined" && ksu.exec) {
+        const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+        window[cb] = (code, stdout, stderr) => {
+          delete window[cb];
+          resolve({ code, stdout: stdout || "", stderr: stderr || "" });
+        };
+        ksu.exec(cmd, "{}", cb);
+      } else {
+        resolve({ code: -1, stdout: "", stderr: "WebUI bridge unavailable" });
+      }
+    });
+  }
+
+  async function saveTargets() {
+    const lines = ["# Managed by ART EnsureModifiable WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
+    const b64 = btoa(lines);
+    await execCmd(`echo '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt`);
+    showToast("Saved (takes effect immediately)");
+  }
+
+  async function saveAutoDetect(enabled) {
+    const val = enabled ? "1" : "0";
+    await execCmd(`echo 'auto_detect=${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop`);
+    showToast(`Auto-Detect ${enabled ? "Enabled" : "Disabled"}`);
+  }
+
+  function renderList() {
+    const q = document.getElementById("searchBox").value.trim().toLowerCase();
+    const container = document.getElementById("appList");
+    container.innerHTML = "";
+
+    const filtered = allPackages.filter(p => !q || p.toLowerCase().includes(q));
+    filtered.sort((a, b) => {
+      const as = selectedSet.has(a) ? 0 : 1;
+      const bs = selectedSet.has(b) ? 0 : 1;
+      return as - bs || a.localeCompare(b);
+    });
+
+    for (const pkg of filtered) {
+      const item = document.createElement("div");
+      item.className = "app-item";
+
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "pkg";
+      title.textContent = pkg;
+      left.appendChild(title);
+
+      if (selectedSet.has(pkg)) {
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "Manual Target Active";
+        left.appendChild(badge);
+      }
+
+      const label = document.createElement("label");
+      label.className = "switch";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = selectedSet.has(pkg);
+      input.addEventListener("change", async () => {
+        if (input.checked) selectedSet.add(pkg);
+        else selectedSet.delete(pkg);
+        await saveTargets();
+        renderList();
+      });
+      const slider = document.createElement("span");
+      slider.className = "slider";
+      label.appendChild(input);
+      label.appendChild(slider);
+
+      item.appendChild(left);
+      item.appendChild(label);
+      container.appendChild(item);
+    }
+  }
+
+  async function init() {
+    const cfg = await execCmd(`cat ${MODDIR}/config.prop 2>/dev/null`);
+    const autoOn = !cfg.stdout.includes("auto_detect=0");
+    const autoToggle = document.getElementById("autoToggle");
+    autoToggle.checked = autoOn;
+    autoToggle.addEventListener("change", () => saveAutoDetect(autoToggle.checked));
+
+    const tgt = await execCmd(`cat ${MODDIR}/targets.txt 2>/dev/null`);
+    tgt.stdout.split(/\r?\n/).forEach(line => {
+      const s = line.trim();
+      if (s && !s.startsWith("#")) selectedSet.add(s);
+    });
+
+    const pkgs = await execCmd(`pm list packages -3 | sed 's/^package://' | sort`);
+    allPackages = pkgs.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    renderList();
+  }
+
+  document.getElementById("searchBox").addEventListener("input", renderList);
+  init();
+</script>
+</body>
+</html>

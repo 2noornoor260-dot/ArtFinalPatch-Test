@@ -5,9 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <sstream>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -19,7 +21,7 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-static constexpr const char *FALLBACK_CFG_PATH = "/data/adb/modules/art_final_patch_test/target.txt";
+static constexpr const char *MOD_DIR_FALLBACK = "/data/adb/modules/art_final_patch";
 static constexpr const char *LIBART_PATH = "/apex/com.android.art/lib64/libart.so";
 
 // AOSP external/lzma (7-Zip LZMA SDK) C ABI declarations
@@ -66,27 +68,157 @@ static std::string trim_str(const std::string &s) {
     return s.substr(start, end - start);
 }
 
-static std::string read_target_package(zygisk::Api *api) {
+static int open_mod_file(zygisk::Api *api, const char *filename, int flags, mode_t mode = 0) {
     int fd = -1;
     int dirfd = api->getModuleDir();
     if (dirfd >= 0) {
-        fd = openat(dirfd, "target.txt", O_RDONLY);
+        fd = (flags & O_CREAT) ? openat(dirfd, filename, flags, mode) : openat(dirfd, filename, flags);
         close(dirfd);
     }
     if (fd < 0) {
-        fd = open(FALLBACK_CFG_PATH, O_RDONLY);
+        std::string full = std::string(MOD_DIR_FALLBACK) + "/" + filename;
+        fd = (flags & O_CREAT) ? open(full.c_str(), flags, mode) : open(full.c_str(), flags);
     }
-    if (fd < 0) {
-        return "";
+    return fd;
+}
+
+static std::string read_file_from_mod(zygisk::Api *api, const char *filename) {
+    int fd = open_mod_file(api, filename, O_RDONLY);
+    if (fd < 0) return "";
+    std::string out;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fd);
+    return out;
+}
+
+struct ModuleConfig {
+    bool auto_detect = true;
+    std::vector<std::string> targets;
+};
+
+static ModuleConfig load_config(zygisk::Api *api) {
+    ModuleConfig cfg;
+
+    std::string cfg_raw = read_file_from_mod(api, "config.prop");
+    if (!cfg_raw.empty()) {
+        std::istringstream iss(cfg_raw);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::string t = trim_str(line);
+            if (t == "auto_detect=0") {
+                cfg.auto_detect = false;
+            } else if (t == "auto_detect=1") {
+                cfg.auto_detect = true;
+            }
+        }
     }
 
-    char buf[256] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) {
-        return "";
+    std::string targets_raw = read_file_from_mod(api, "targets.txt");
+    if (!targets_raw.empty()) {
+        std::istringstream iss(targets_raw);
+        std::string line;
+        while (std::getline(iss, line)) {
+            std::string t = trim_str(line);
+            if (!t.empty() && t[0] != '#') {
+                cfg.targets.push_back(t);
+            }
+        }
     }
-    return trim_str(std::string(buf, static_cast<size_t>(n)));
+
+    return cfg;
+}
+
+static bool is_blacklisted_package(const std::string &pkg) {
+    static const char *kBlacklist[] = {
+        "com.google.android.gms",
+        "com.google.android.gsf",
+        "com.android.vending",
+        "com.google.android.webview",
+        "com.android.webview",
+        "com.topjohnwu.magisk",
+        "io.github.vvb2060.magisk",
+        "org.lsposed.manager",
+        "io.github.a13e300.ksuwebui",
+        "com.dergoogler.mmrl"
+    };
+    for (const char *b : kBlacklist) {
+        if (pkg == b) return true;
+    }
+    return false;
+}
+
+static bool file_tail_contains_needle(const std::string &path, const char *needle, size_t needle_len) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+
+    // Read up to the last 256 KB where the APK ZIP Central Directory resides
+    constexpr off_t kTailWindow = 256 * 1024;
+    off_t read_len = (st.st_size < kTailWindow) ? st.st_size : kTailWindow;
+    off_t offset = st.st_size - read_len;
+
+    if (lseek(fd, offset, SEEK_SET) < 0) {
+        close(fd);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(read_len));
+    ssize_t n = read(fd, buf.data(), buf.size());
+    close(fd);
+    if (n <= 0) return false;
+
+    return memmem(buf.data(), static_cast<size_t>(n), needle, needle_len) != nullptr;
+}
+
+static bool is_npdcc_protected_app(const std::string &pkg) {
+    DIR *dir = opendir("/data/app");
+    if (!dir) return false;
+
+    std::string prefix = pkg + "-";
+    bool found = false;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string entry_name(ent->d_name);
+
+        // Android 11+ randomized container directory: /data/app/~~xxxx==/<pkg>-yyyy==/
+        if (entry_name.rfind("~~", 0) == 0) {
+            std::string sub_path = std::string("/data/app/") + entry_name;
+            DIR *sub_dir = opendir(sub_path.c_str());
+            if (!sub_dir) continue;
+            struct dirent *sub_ent;
+            while ((sub_ent = readdir(sub_dir)) != nullptr) {
+                if (strncmp(sub_ent->d_name, prefix.c_str(), prefix.size()) == 0) {
+                    std::string app_dir = sub_path + "/" + sub_ent->d_name;
+                    if (file_tail_contains_needle(app_dir + "/base.apk", "libnpdcc.so", 11) ||
+                        file_tail_contains_needle(app_dir + "/split_config.arm64_v8a.apk", "libnpdcc.so", 11)) {
+                        found = true;
+                    }
+                    break;
+                }
+            }
+            closedir(sub_dir);
+            if (found) break;
+        } else if (strncmp(ent->d_name, prefix.c_str(), prefix.size()) == 0) {
+            std::string app_dir = std::string("/data/app/") + entry_name;
+            if (file_tail_contains_needle(app_dir + "/base.apk", "libnpdcc.so", 11) ||
+                file_tail_contains_needle(app_dir + "/split_config.arm64_v8a.apk", "libnpdcc.so", 11)) {
+                found = true;
+            }
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
 }
 
 static uintptr_t get_module_base(const char *target_path) {
@@ -180,12 +312,11 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
     if (crc32_gen) crc32_gen();
     if (crc64_gen) crc64_gen();
 
-    // Generous zero-initialized state buffer for CXzUnpacker across Android versions
     std::vector<uint8_t> unpacker_state(65536, 0);
     construct_fn(unpacker_state.data(), &kStdAlloc);
     init_fn(unpacker_state.data());
 
-    decompressed.resize(4 * 1024 * 1024); // Start with 4 MB
+    decompressed.resize(4 * 1024 * 1024);
     size_t in_offset = 0;
     size_t out_offset = 0;
     bool ok = false;
@@ -203,7 +334,6 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
         size_t out_chunk = decompressed.size() - out_offset;
         int status = 0;
 
-        // srcWasFinished = 1, finishMode = 0 (CODER_FINISH_ANY)
         int res = code_fn(
             unpacker_state.data(),
             decompressed.data() + out_offset,
@@ -223,7 +353,6 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
             break;
         }
 
-        // CODER_STATUS_FINISHED_WITH_MARK == 1
         if (status == 1 || (in_offset == comp_size && out_chunk == 0)) {
             decompressed.resize(out_offset);
             ok = (out_offset > 0);
@@ -233,24 +362,53 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
 
     free_fn(unpacker_state.data());
     dlclose(handle);
-
-    if (ok) {
-        LOGI("Decompressed .gnu_debugdata: %zu -> %zu bytes", comp_size, decompressed.size());
-    }
     return ok;
 }
 
-static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path) {
+static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, const char *elf_path) {
     std::vector<SymMatch> matches;
-    int fd = open(elf_path, O_RDONLY);
-    if (fd < 0) {
-        LOGE("Failed to open %s: %s", elf_path, strerror(errno));
+
+    struct stat st {};
+    if (stat(elf_path, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr))) {
+        LOGE("Failed to stat %s: %s", elf_path, strerror(errno));
         return matches;
     }
 
-    struct stat st {};
-    if (fstat(fd, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr))) {
-        close(fd);
+    std::ostringstream key_ss;
+    key_ss << static_cast<unsigned long long>(st.st_ino) << ":"
+           << static_cast<unsigned long long>(st.st_size) << ":"
+           << static_cast<long long>(st.st_mtime);
+    std::string expected_key = key_ss.str();
+
+    // 1. Try fast cache first
+    std::string cache_raw = read_file_from_mod(api, "cache.txt");
+    if (!cache_raw.empty()) {
+        std::istringstream iss(cache_raw);
+        std::string header;
+        if (std::getline(iss, header) && trim_str(header) == expected_key) {
+            std::string line;
+            while (std::getline(iss, line)) {
+                std::string t = trim_str(line);
+                if (t.empty()) continue;
+                size_t sp = t.find(' ');
+                if (sp != std::string::npos) {
+                    uintptr_t rel = static_cast<uintptr_t>(strtoull(t.substr(0, sp).c_str(), nullptr, 16));
+                    std::string name = trim_str(t.substr(sp + 1));
+                    if (rel != 0 && !name.empty()) {
+                        matches.push_back({name, rel});
+                    }
+                }
+            }
+            if (!matches.empty()) {
+                return matches;
+            }
+        }
+    }
+
+    // 2. Cache miss -> resolve from libart.so (.gnu_debugdata) and save cache
+    int fd = open(elf_path, O_RDONLY);
+    if (fd < 0) {
+        LOGE("Failed to open %s: %s", elf_path, strerror(errno));
         return matches;
     }
 
@@ -278,10 +436,8 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
     }
     if (min_vaddr == UINTPTR_MAX) min_vaddr = 0;
 
-    // 1. Check main ELF symbol tables first
     scan_elf_symtabs(data, file_size, min_vaddr, matches);
 
-    // 2. Check compressed .gnu_debugdata section (used by Android APEX libart.so)
     if (matches.empty() && ehdr->e_shoff != 0 && ehdr->e_shstrndx < ehdr->e_shnum) {
         const auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(data + ehdr->e_shoff);
         const auto &shstr_sec = shdrs[ehdr->e_shstrndx];
@@ -294,8 +450,7 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
                         shdrs[i].sh_offset + shdrs[i].sh_size <= file_size) {
                         std::vector<uint8_t> debug_elf;
                         if (decompress_gnu_debugdata(data + shdrs[i].sh_offset, shdrs[i].sh_size, debug_elf)) {
-                            size_t scanned = scan_elf_symtabs(debug_elf.data(), debug_elf.size(), min_vaddr, matches);
-                            LOGI("Scanned %zu symbols in .gnu_debugdata, found %zu matches", scanned, matches.size());
+                            scan_elf_symtabs(debug_elf.data(), debug_elf.size(), min_vaddr, matches);
                         }
                         break;
                     }
@@ -305,6 +460,21 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
     }
 
     munmap(map, file_size);
+
+    if (!matches.empty()) {
+        int cfd = open_mod_file(api, "cache.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (cfd >= 0) {
+            std::ostringstream out_ss;
+            out_ss << expected_key << "\n";
+            for (const auto &m : matches) {
+                out_ss << std::hex << m.rel_addr << " " << m.name << "\n";
+            }
+            std::string serialized = out_ss.str();
+            write(cfd, serialized.data(), serialized.size());
+            close(cfd);
+        }
+    }
+
     return matches;
 }
 
@@ -352,57 +522,79 @@ public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         this->api_ = api;
         this->env_ = env;
-        LOGI("ArtFinalPatch v1.5 loaded in PID %d (uid=%d)", getpid(), getuid());
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        if (!args->nice_name) {
+        // 1. Never touch system UIDs or processes on DenyList
+        if (!args->nice_name || args->uid < 10000 || (api_->getFlags() & zygisk::PROCESS_ON_DENYLIST)) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        std::string target = read_target_package(api_);
-        if (target.empty()) {
-            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
-            return;
-        }
-
-        bool matched = false;
-        std::string matched_proc;
+        std::string full_proc;
         const char *proc = env_->GetStringUTFChars(args->nice_name, nullptr);
         if (proc) {
-            size_t tlen = target.size();
-            if (target == proc || (strncmp(proc, target.c_str(), tlen) == 0 && proc[tlen] == ':')) {
-                matched = true;
-                matched_proc = proc;
-            }
+            full_proc = proc;
             env_->ReleaseStringUTFChars(args->nice_name, proc);
         }
-
-        if (!matched) {
+        if (full_proc.empty()) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        LOGI("Matched target process: %s (uid=%d)", matched_proc.c_str(), getuid());
+        // Extract base package name (strip ':subprocess' suffix if present)
+        size_t colon = full_proc.find(':');
+        std::string base_pkg = (colon == std::string::npos) ? full_proc : full_proc.substr(0, colon);
+
+        // 2. Never touch Google Play Services, WebView, or root managers
+        if (is_blacklisted_package(base_pkg)) {
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        ModuleConfig cfg = load_config(api_);
+        const char *match_reason = nullptr;
+
+        for (const auto &t : cfg.targets) {
+            if (t == base_pkg) {
+                match_reason = "manual target";
+                break;
+            }
+        }
+
+        if (!match_reason && cfg.auto_detect) {
+            if (is_npdcc_protected_app(base_pkg)) {
+                match_reason = "auto-detected libnpdcc.so";
+            }
+        }
+
+        // 3. Immediately unload module from all other apps so nothing is affected
+        if (!match_reason) {
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
         uintptr_t base = get_module_base(LIBART_PATH);
         if (base == 0) {
-            LOGE("Could not find libart.so base for %s", matched_proc.c_str());
+            LOGE("Could not find libart.so base for %s", full_proc.c_str());
             return;
         }
 
-        auto offsets = find_ensure_modifiable_offsets(LIBART_PATH);
+        auto offsets = find_ensure_modifiable_offsets(api_, LIBART_PATH);
         if (offsets.empty()) {
-            LOGE("No EnsureModifiable symbols found in %s", LIBART_PATH);
+            LOGE("No EnsureModifiable symbols found for %s", full_proc.c_str());
             return;
         }
 
+        int patched = 0;
         for (const auto &sym : offsets) {
             uintptr_t addr = base + sym.rel_addr;
             if (patch_return_true(addr)) {
-                LOGI("Patched %s at 0x%lx in %s", sym.name.c_str(), addr, matched_proc.c_str());
+                ++patched;
             }
+        }
+        if (patched > 0) {
+            LOGI("Applied %d EnsureModifiable patch(es) to %s (%s)", patched, full_proc.c_str(), match_reason);
         }
     }
 
