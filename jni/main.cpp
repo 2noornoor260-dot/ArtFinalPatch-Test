@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 #include "zygisk.hpp"
 
 #define LOG_TAG "ArtFinalPatch"
@@ -18,24 +19,54 @@
 static constexpr const char *TARGET_CFG_PATH = "/data/local/tmp/art_patch_target.txt";
 static constexpr const char *LIBART_PATH = "/apex/com.android.art/lib64/libart.so";
 
-static std::string read_target_package() {
-    FILE *fp = fopen(TARGET_CFG_PATH, "r");
-    if (!fp) return "";
-    char buf[256] = {0};
-    if (!fgets(buf, sizeof(buf), fp)) {
-        fclose(fp);
-        return "";
-    }
-    fclose(fp);
-    std::string pkg(buf);
-    while (!pkg.empty() && std::isspace(static_cast<unsigned char>(pkg.back()))) {
-        pkg.pop_back();
-    }
+static std::string trim_str(const std::string &s) {
     size_t start = 0;
-    while (start < pkg.size() && std::isspace(static_cast<unsigned char>(pkg[start]))) {
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
         ++start;
     }
-    return pkg.substr(start);
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+static void companion_handler(int client_fd) {
+    std::string pkg;
+    FILE *fp = fopen(TARGET_CFG_PATH, "r");
+    if (fp) {
+        char buf[256] = {0};
+        if (fgets(buf, sizeof(buf), fp)) {
+            pkg = trim_str(buf);
+        }
+        fclose(fp);
+    }
+    uint32_t len = static_cast<uint32_t>(pkg.size());
+    write(client_fd, &len, sizeof(len));
+    if (len > 0) {
+        write(client_fd, pkg.data(), len);
+    }
+    close(client_fd);
+}
+
+static std::string fetch_target_via_companion(zygisk::Api *api) {
+    int fd = api->connectCompanion();
+    if (fd < 0) {
+        LOGE("connectCompanion failed");
+        return "";
+    }
+    uint32_t len = 0;
+    if (read(fd, &len, sizeof(len)) != sizeof(len) || len == 0 || len >= 256) {
+        close(fd);
+        return "";
+    }
+    std::string pkg(len, '\0');
+    ssize_t r = read(fd, &pkg[0], len);
+    close(fd);
+    if (r != static_cast<ssize_t>(len)) {
+        return "";
+    }
+    return trim_str(pkg);
 }
 
 static uintptr_t get_module_base(const char *target_path) {
@@ -58,24 +89,33 @@ static uintptr_t get_module_base(const char *target_path) {
     return base;
 }
 
-static uintptr_t find_symbol_addr(const char *elf_path, uintptr_t base_addr, const char *sym_name) {
+struct SymMatch {
+    std::string name;
+    uintptr_t rel_addr;
+};
+
+static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path) {
+    std::vector<SymMatch> matches;
     int fd = open(elf_path, O_RDONLY);
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        LOGE("Failed to open %s", elf_path);
+        return matches;
+    }
 
     struct stat st {};
     if (fstat(fd, &st) < 0 || st.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr))) {
         close(fd);
-        return 0;
+        return matches;
     }
 
     void *map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (map == MAP_FAILED) return 0;
+    if (map == MAP_FAILED) return matches;
 
     auto *ehdr = reinterpret_cast<Elf64_Ehdr *>(map);
     if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
         munmap(map, st.st_size);
-        return 0;
+        return matches;
     }
 
     uintptr_t min_vaddr = UINTPTR_MAX;
@@ -86,9 +126,7 @@ static uintptr_t find_symbol_addr(const char *elf_path, uintptr_t base_addr, con
         }
     }
     if (min_vaddr == UINTPTR_MAX) min_vaddr = 0;
-    uintptr_t load_bias = base_addr - min_vaddr;
 
-    uintptr_t result = 0;
     auto *shdrs = reinterpret_cast<Elf64_Shdr *>(reinterpret_cast<uint8_t *>(map) + ehdr->e_shoff);
     for (int i = 0; i < ehdr->e_shnum; ++i) {
         if (shdrs[i].sh_type == SHT_SYMTAB || shdrs[i].sh_type == SHT_DYNSYM) {
@@ -97,17 +135,18 @@ static uintptr_t find_symbol_addr(const char *elf_path, uintptr_t base_addr, con
             const char *strtab = reinterpret_cast<const char *>(map) + shdrs[shdrs[i].sh_link].sh_offset;
             size_t count = shdrs[i].sh_size / sizeof(Elf64_Sym);
             for (size_t j = 0; j < count; ++j) {
-                if (syms[j].st_value != 0 && strcmp(strtab + syms[j].st_name, sym_name) == 0) {
-                    result = load_bias + syms[j].st_value;
-                    break;
+                if (syms[j].st_value != 0) {
+                    const char *sname = strtab + syms[j].st_name;
+                    if (strstr(sname, "EnsureModifiable") != nullptr) {
+                        matches.push_back({sname, syms[j].st_value - min_vaddr});
+                    }
                 }
             }
-            if (result != 0) break;
         }
     }
 
     munmap(map, st.st_size);
-    return result;
+    return matches;
 }
 
 static bool patch_return_true(uintptr_t addr) {
@@ -140,8 +179,13 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        std::string target = read_target_package();
-        if (target.empty() || !args->nice_name) {
+        if (!args->nice_name) {
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        std::string target = fetch_target_via_companion(api_);
+        if (target.empty()) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -158,11 +202,18 @@ public:
 
         if (!should_patch_) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        LOGI("Matched target process: %s", matched_proc_.c_str());
+        offsets_ = find_ensure_modifiable_offsets(LIBART_PATH);
+        if (offsets_.empty()) {
+            LOGE("No EnsureModifiable symbols found in %s", LIBART_PATH);
         }
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (!should_patch_) return;
+        if (!should_patch_ || offsets_.empty()) return;
 
         uintptr_t base = get_module_base(LIBART_PATH);
         if (base == 0) {
@@ -170,22 +221,11 @@ public:
             return;
         }
 
-        const char *symbols[] = {
-            "_ZN3art3JNIILb0EE16EnsureModifiableEPNS_8ArtFieldE",
-            "_ZN3art3JNIILb1EE16EnsureModifiableEPNS_8ArtFieldE"
-        };
-
-        int patched = 0;
-        for (const char *sym : symbols) {
-            uintptr_t addr = find_symbol_addr(LIBART_PATH, base, sym);
-            if (addr != 0 && patch_return_true(addr)) {
-                LOGI("Patched %s at 0x%lx in %s", sym, addr, matched_proc_.c_str());
-                ++patched;
+        for (const auto &sym : offsets_) {
+            uintptr_t addr = base + sym.rel_addr;
+            if (patch_return_true(addr)) {
+                LOGI("Patched %s at 0x%lx in %s", sym.name.c_str(), addr, matched_proc_.c_str());
             }
-        }
-
-        if (patched == 0) {
-            LOGE("EnsureModifiable symbol not found in %s", matched_proc_.c_str());
         }
     }
 
@@ -194,6 +234,8 @@ private:
     JNIEnv *env_ = nullptr;
     bool should_patch_ = false;
     std::string matched_proc_;
+    std::vector<SymMatch> offsets_;
 };
 
 REGISTER_ZYGISK_MODULE(ArtFinalPatchModule)
+REGISTER_ZYGISK_COMPANION(companion_handler)

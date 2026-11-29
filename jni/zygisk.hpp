@@ -132,3 +132,5 @@ struct Api {
 } // namespace zygisk
 
 #define REGISTER_ZYGISK_MODULE(clazz) extern "C" [[gnu::visibility("default")]] void zygisk_module_entry(void *api, void *env) {     static clazz module;     static zygisk::internal::module_abi abi(&module);     static zygisk::Api api_obj;     auto *tbl = reinterpret_cast<zygisk::internal::api_table *>(api);     api_obj.tbl = tbl;     if (tbl && tbl->registerModule && tbl->registerModule(tbl, &abi)) {         module.onLoad(&api_obj, reinterpret_cast<JNIEnv *>(env));     } }
+
+#define REGISTER_ZYGISK_COMPANION(func) extern "C" [[gnu::visibility("default")]] void zygisk_companion_entry(int client) {     func(client); }
