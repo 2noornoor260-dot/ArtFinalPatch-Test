@@ -1,5 +1,6 @@
 #include <android/log.h>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,7 +17,7 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-static constexpr const char *TARGET_CFG_PATH = "/data/local/tmp/art_patch_target.txt";
+static constexpr const char *FALLBACK_CFG_PATH = "/data/adb/modules/art_final_patch_test/target.txt";
 static constexpr const char *LIBART_PATH = "/apex/com.android.art/lib64/libart.so";
 
 static std::string trim_str(const std::string &s) {
@@ -31,42 +32,28 @@ static std::string trim_str(const std::string &s) {
     return s.substr(start, end - start);
 }
 
-static void companion_handler(int client_fd) {
-    std::string pkg;
-    FILE *fp = fopen(TARGET_CFG_PATH, "r");
-    if (fp) {
-        char buf[256] = {0};
-        if (fgets(buf, sizeof(buf), fp)) {
-            pkg = trim_str(buf);
-        }
-        fclose(fp);
+static std::string read_target_package(zygisk::Api *api) {
+    int fd = -1;
+    int dirfd = api->getModuleDir();
+    if (dirfd >= 0) {
+        fd = openat(dirfd, "target.txt", O_RDONLY);
+        close(dirfd);
     }
-    uint32_t len = static_cast<uint32_t>(pkg.size());
-    write(client_fd, &len, sizeof(len));
-    if (len > 0) {
-        write(client_fd, pkg.data(), len);
-    }
-    close(client_fd);
-}
-
-static std::string fetch_target_via_companion(zygisk::Api *api) {
-    int fd = api->connectCompanion();
     if (fd < 0) {
-        LOGE("connectCompanion failed");
+        fd = open(FALLBACK_CFG_PATH, O_RDONLY);
+    }
+    if (fd < 0) {
+        LOGE("Cannot open target.txt (dirfd=%d): %s", dirfd, strerror(errno));
         return "";
     }
-    uint32_t len = 0;
-    if (read(fd, &len, sizeof(len)) != sizeof(len) || len == 0 || len >= 256) {
-        close(fd);
-        return "";
-    }
-    std::string pkg(len, '\0');
-    ssize_t r = read(fd, &pkg[0], len);
+
+    char buf[256] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (r != static_cast<ssize_t>(len)) {
+    if (n <= 0) {
         return "";
     }
-    return trim_str(pkg);
+    return trim_str(std::string(buf, static_cast<size_t>(n)));
 }
 
 static uintptr_t get_module_base(const char *target_path) {
@@ -98,7 +85,7 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
     std::vector<SymMatch> matches;
     int fd = open(elf_path, O_RDONLY);
     if (fd < 0) {
-        LOGE("Failed to open %s", elf_path);
+        LOGE("Failed to open %s: %s", elf_path, strerror(errno));
         return matches;
     }
 
@@ -110,7 +97,10 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
 
     void *map = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (map == MAP_FAILED) return matches;
+    if (map == MAP_FAILED) {
+        LOGE("mmap failed for %s: %s", elf_path, strerror(errno));
+        return matches;
+    }
 
     auto *ehdr = reinterpret_cast<Elf64_Ehdr *>(map);
     if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) {
@@ -157,7 +147,7 @@ static bool patch_return_true(uintptr_t addr) {
     size_t len = page_end - page_start;
 
     if (mprotect(reinterpret_cast<void *>(page_start), len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        LOGE("mprotect RWX failed at 0x%lx", addr);
+        LOGE("mprotect RWX failed at 0x%lx: %s (errno=%d)", addr, strerror(errno), errno);
         return false;
     }
 
@@ -176,6 +166,7 @@ public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         this->api_ = api;
         this->env_ = env;
+        LOGI("ArtFinalPatch v1.3 loaded in PID %d (uid=%d)", getpid(), getuid());
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
@@ -184,47 +175,47 @@ public:
             return;
         }
 
-        std::string target = fetch_target_via_companion(api_);
+        std::string target = read_target_package(api_);
         if (target.empty()) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
+        bool matched = false;
+        std::string matched_proc;
         const char *proc = env_->GetStringUTFChars(args->nice_name, nullptr);
         if (proc) {
             size_t tlen = target.size();
             if (target == proc || (strncmp(proc, target.c_str(), tlen) == 0 && proc[tlen] == ':')) {
-                should_patch_ = true;
-                matched_proc_ = proc;
+                matched = true;
+                matched_proc = proc;
             }
             env_->ReleaseStringUTFChars(args->nice_name, proc);
         }
 
-        if (!should_patch_) {
+        if (!matched) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        LOGI("Matched target process: %s", matched_proc_.c_str());
-        offsets_ = find_ensure_modifiable_offsets(LIBART_PATH);
-        if (offsets_.empty()) {
-            LOGE("No EnsureModifiable symbols found in %s", LIBART_PATH);
-        }
-    }
-
-    void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (!should_patch_ || offsets_.empty()) return;
+        LOGI("Matched target process: %s (uid=%d)", matched_proc.c_str(), getuid());
 
         uintptr_t base = get_module_base(LIBART_PATH);
         if (base == 0) {
-            LOGE("Could not find libart.so base for %s", matched_proc_.c_str());
+            LOGE("Could not find libart.so base for %s", matched_proc.c_str());
             return;
         }
 
-        for (const auto &sym : offsets_) {
+        auto offsets = find_ensure_modifiable_offsets(LIBART_PATH);
+        if (offsets.empty()) {
+            LOGE("No EnsureModifiable symbols found in %s", LIBART_PATH);
+            return;
+        }
+
+        for (const auto &sym : offsets) {
             uintptr_t addr = base + sym.rel_addr;
             if (patch_return_true(addr)) {
-                LOGI("Patched %s at 0x%lx in %s", sym.name.c_str(), addr, matched_proc_.c_str());
+                LOGI("Patched %s at 0x%lx in %s", sym.name.c_str(), addr, matched_proc.c_str());
             }
         }
     }
@@ -232,10 +223,6 @@ public:
 private:
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
-    bool should_patch_ = false;
-    std::string matched_proc_;
-    std::vector<SymMatch> offsets_;
 };
 
 REGISTER_ZYGISK_MODULE(ArtFinalPatchModule)
-REGISTER_ZYGISK_COMPANION(companion_handler)

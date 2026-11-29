@@ -19,11 +19,12 @@ jobs:
         run: |
           mkdir -p out/zygisk
           cp module/module.prop out/
+          cp module/target.txt out/
           cp libs/arm64-v8a/libart_final_patch.so out/zygisk/arm64-v8a.so
-          cd out && zip -r ../ArtFinalPatch-Test-v1.2.zip .
+          cd out && zip -r ../ArtFinalPatch-Test-v1.3.zip .
 
       - name: Upload Module ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: ArtFinalPatch-Test-v1.2
-          path: ArtFinalPatch-Test-v1.2.zip
+          name: ArtFinalPatch-Test-v1.3
+          path: ArtFinalPatch-Test-v1.3.zip

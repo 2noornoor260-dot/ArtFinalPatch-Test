@@ -1,6 +1,6 @@
 id=art_final_patch_test
 name=ART EnsureModifiable Single-App Patch (Test)
-version=v1.2-test
-versionCode=3
+version=v1.3-test
+versionCode=4
 author=CustomTest
-description=Temporary single-app in-memory patch for EnsureModifiable on Android 17. Uses Zygisk Companion to bypass SELinux.
+description=Temporary single-app in-memory patch for EnsureModifiable on Android 17. Direct module-dir config & preAppSpecialize patch.
