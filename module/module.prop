@@ -1,6 +1,6 @@
 id=art_final_patch_test
 name=ART EnsureModifiable Single-App Patch (Test)
-version=v1.4-test
-versionCode=5
+version=v1.5-test
+versionCode=6
 author=CustomTest
-description=Temporary single-app in-memory patch for EnsureModifiable on Android 17. Decompresses .gnu_debugdata and uses anon-page replacement to bypass SELinux execmod.
+description=Temporary single-app in-memory patch for EnsureModifiable on Android 17. Uses Android native liblzma XzUnpacker API.

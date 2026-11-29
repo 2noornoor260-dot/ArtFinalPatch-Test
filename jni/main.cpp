@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <elf.h>
@@ -21,20 +22,36 @@
 static constexpr const char *FALLBACK_CFG_PATH = "/data/adb/modules/art_final_patch_test/target.txt";
 static constexpr const char *LIBART_PATH = "/apex/com.android.art/lib64/libart.so";
 
-using lzma_ret_t = int;
-static constexpr lzma_ret_t LZMA_OK_VAL = 0;
-static constexpr lzma_ret_t LZMA_BUF_ERROR_VAL = 10;
+// AOSP external/lzma (7-Zip LZMA SDK) C ABI declarations
+struct ISzAlloc {
+    void *(*Alloc)(const ISzAlloc *p, size_t size);
+    void (*Free)(const ISzAlloc *p, void *address);
+};
 
-using lzma_stream_buffer_decode_fn = lzma_ret_t (*)(
-    uint64_t *memlimit,
-    uint32_t flags,
-    const void *allocator,
-    const uint8_t *in,
-    size_t *in_pos,
-    size_t in_size,
-    uint8_t *out,
-    size_t *out_pos,
-    size_t out_size
+static void *sz_alloc(const ISzAlloc *, size_t size) {
+    return malloc(size);
+}
+
+static void sz_free(const ISzAlloc *, void *address) {
+    free(address);
+}
+
+static constexpr ISzAlloc kStdAlloc = {sz_alloc, sz_free};
+
+using CrcGenerateTableFn = void (*)();
+using Crc64GenerateTableFn = void (*)();
+using XzUnpackerConstructFn = void (*)(void *p, const ISzAlloc *alloc);
+using XzUnpackerInitFn = void (*)(void *p);
+using XzUnpackerFreeFn = void (*)(void *p);
+using XzUnpackerCodeFn = int (*)(
+    void *p,
+    uint8_t *dest,
+    size_t *destLen,
+    const uint8_t *src,
+    size_t *srcLen,
+    int srcWasFinished,
+    int finishMode,
+    int *status
 );
 
 static std::string trim_str(const std::string &s) {
@@ -97,12 +114,13 @@ struct SymMatch {
     uintptr_t rel_addr;
 };
 
-static void scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_vaddr, std::vector<SymMatch> &out) {
-    if (size < sizeof(Elf64_Ehdr)) return;
+static size_t scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_vaddr, std::vector<SymMatch> &out) {
+    size_t total_scanned = 0;
+    if (size < sizeof(Elf64_Ehdr)) return 0;
     const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(data);
-    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) return;
-    if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0) return;
-    if (ehdr->e_shoff + static_cast<uint64_t>(ehdr->e_shnum) * sizeof(Elf64_Shdr) > size) return;
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS64) return 0;
+    if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0) return 0;
+    if (ehdr->e_shoff + static_cast<uint64_t>(ehdr->e_shnum) * sizeof(Elf64_Shdr) > size) return 0;
 
     const auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(data + ehdr->e_shoff);
     for (int i = 0; i < ehdr->e_shnum; ++i) {
@@ -116,6 +134,7 @@ static void scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_vad
             const auto *syms = reinterpret_cast<const Elf64_Sym *>(data + sym_sec.sh_offset);
             const char *strtab = reinterpret_cast<const char *>(data + str_sec.sh_offset);
             size_t count = sym_sec.sh_size / sizeof(Elf64_Sym);
+            total_scanned += count;
             for (size_t j = 0; j < count; ++j) {
                 if (syms[j].st_value != 0 && syms[j].st_name < str_sec.sh_size) {
                     const char *sname = strtab + syms[j].st_name;
@@ -126,6 +145,7 @@ static void scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_vad
             }
         }
     }
+    return total_scanned;
 }
 
 static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size, std::vector<uint8_t> &decompressed) {
@@ -144,42 +164,80 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
         return false;
     }
 
-    auto decode_fn = reinterpret_cast<lzma_stream_buffer_decode_fn>(
-        dlsym(handle, "lzma_stream_buffer_decode")
-    );
-    if (!decode_fn) {
-        LOGE("dlsym lzma_stream_buffer_decode failed");
+    auto crc32_gen = reinterpret_cast<CrcGenerateTableFn>(dlsym(handle, "CrcGenerateTable"));
+    auto crc64_gen = reinterpret_cast<Crc64GenerateTableFn>(dlsym(handle, "Crc64GenerateTable"));
+    auto construct_fn = reinterpret_cast<XzUnpackerConstructFn>(dlsym(handle, "XzUnpacker_Construct"));
+    auto init_fn = reinterpret_cast<XzUnpackerInitFn>(dlsym(handle, "XzUnpacker_Init"));
+    auto code_fn = reinterpret_cast<XzUnpackerCodeFn>(dlsym(handle, "XzUnpacker_Code"));
+    auto free_fn = reinterpret_cast<XzUnpackerFreeFn>(dlsym(handle, "XzUnpacker_Free"));
+
+    if (!construct_fn || !init_fn || !code_fn || !free_fn) {
+        LOGE("dlsym XzUnpacker functions failed");
         dlclose(handle);
         return false;
     }
 
-    size_t out_cap = 8 * 1024 * 1024; // 8 MB initial capacity
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        decompressed.resize(out_cap);
-        uint64_t memlimit = UINT64_MAX;
-        size_t in_pos = 0;
-        size_t out_pos = 0;
-        lzma_ret_t ret = decode_fn(
-            &memlimit, 0, nullptr,
-            comp_data, &in_pos, comp_size,
-            decompressed.data(), &out_pos, decompressed.size()
+    if (crc32_gen) crc32_gen();
+    if (crc64_gen) crc64_gen();
+
+    // Generous zero-initialized state buffer for CXzUnpacker across Android versions
+    std::vector<uint8_t> unpacker_state(65536, 0);
+    construct_fn(unpacker_state.data(), &kStdAlloc);
+    init_fn(unpacker_state.data());
+
+    decompressed.resize(4 * 1024 * 1024); // Start with 4 MB
+    size_t in_offset = 0;
+    size_t out_offset = 0;
+    bool ok = false;
+
+    while (true) {
+        if (out_offset == decompressed.size()) {
+            if (decompressed.size() >= 64 * 1024 * 1024) {
+                LOGE("Decompressed .gnu_debugdata exceeded 64 MB safety limit");
+                break;
+            }
+            decompressed.resize(decompressed.size() * 2);
+        }
+
+        size_t in_chunk = comp_size - in_offset;
+        size_t out_chunk = decompressed.size() - out_offset;
+        int status = 0;
+
+        // srcWasFinished = 1, finishMode = 0 (CODER_FINISH_ANY)
+        int res = code_fn(
+            unpacker_state.data(),
+            decompressed.data() + out_offset,
+            &out_chunk,
+            comp_data + in_offset,
+            &in_chunk,
+            1,
+            0,
+            &status
         );
-        if (ret == LZMA_OK_VAL) {
-            decompressed.resize(out_pos);
-            dlclose(handle);
-            LOGI("Decompressed .gnu_debugdata: %zu -> %zu bytes", comp_size, out_pos);
-            return true;
+
+        in_offset += in_chunk;
+        out_offset += out_chunk;
+
+        if (res != 0) {
+            LOGE("XzUnpacker_Code failed with res=%d status=%d", res, status);
+            break;
         }
-        if (ret == LZMA_BUF_ERROR_VAL) {
-            out_cap *= 2;
-            continue;
+
+        // CODER_STATUS_FINISHED_WITH_MARK == 1
+        if (status == 1 || (in_offset == comp_size && out_chunk == 0)) {
+            decompressed.resize(out_offset);
+            ok = (out_offset > 0);
+            break;
         }
-        LOGE("lzma_stream_buffer_decode failed with code %d", ret);
-        break;
     }
 
+    free_fn(unpacker_state.data());
     dlclose(handle);
-    return false;
+
+    if (ok) {
+        LOGI("Decompressed .gnu_debugdata: %zu -> %zu bytes", comp_size, decompressed.size());
+    }
+    return ok;
 }
 
 static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path) {
@@ -236,7 +294,8 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(const char *elf_path
                         shdrs[i].sh_offset + shdrs[i].sh_size <= file_size) {
                         std::vector<uint8_t> debug_elf;
                         if (decompress_gnu_debugdata(data + shdrs[i].sh_offset, shdrs[i].sh_size, debug_elf)) {
-                            scan_elf_symtabs(debug_elf.data(), debug_elf.size(), min_vaddr, matches);
+                            size_t scanned = scan_elf_symtabs(debug_elf.data(), debug_elf.size(), min_vaddr, matches);
+                            LOGI("Scanned %zu symbols in .gnu_debugdata, found %zu matches", scanned, matches.size());
                         }
                         break;
                     }
@@ -260,11 +319,9 @@ static bool patch_return_true(uintptr_t addr) {
                          ? static_cast<size_t>(page_size) * 2
                          : static_cast<size_t>(page_size);
 
-    // Copy original executable page(s) into a buffer
     std::vector<uint8_t> backup(map_len);
     memcpy(backup.data(), reinterpret_cast<const void *>(page_start), map_len);
 
-    // Replace file-backed mapping with anonymous RWX mapping to avoid SELinux execmod denial
     void *new_map = mmap(
         reinterpret_cast<void *>(page_start),
         map_len,
@@ -295,7 +352,7 @@ public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         this->api_ = api;
         this->env_ = env;
-        LOGI("ArtFinalPatch v1.4 loaded in PID %d (uid=%d)", getpid(), getuid());
+        LOGI("ArtFinalPatch v1.5 loaded in PID %d (uid=%d)", getpid(), getuid());
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
