@@ -3,7 +3,7 @@ MODDIR="${0%/*}"
 CONFIG_FILE="$MODDIR/config.prop"
 TARGETS_FILE="$MODDIR/targets.txt"
 
-[ -f "$CONFIG_FILE" ] || echo "auto_detect=1" > "$CONFIG_FILE"
+[ -f "$CONFIG_FILE" ] || printf 'auto_detect=1\nall_user_apps=0\n' > "$CONFIG_FILE"
 [ -f "$TARGETS_FILE" ] || touch "$TARGETS_FILE"
 
 # 1. Launch KsuWebUI or MMRL WebUI if installed
@@ -29,13 +29,15 @@ read_key() {
     done
 }
 
-get_auto_detect() {
-    val=$(grep -E '^auto_detect=' "$CONFIG_FILE" | head -n 1 | cut -d'=' -f2 | tr -d ' \r\n')
-    [ "$val" = "0" ] && echo "0" || echo "1"
+get_prop() {
+    key="$1"
+    def="$2"
+    val=$(grep -E "^${key}=" "$CONFIG_FILE" | head -n 1 | cut -d'=' -f2 | tr -d ' \r\n')
+    [ -z "$val" ] && echo "$def" || echo "$val"
 }
 
-set_auto_detect() {
-    echo "auto_detect=$1" > "$CONFIG_FILE"
+save_props() {
+    printf 'auto_detect=%s\nall_user_apps=%s\n' "$1" "$2" > "$CONFIG_FILE"
     chmod 0644 "$CONFIG_FILE"
     chcon u:object_r:system_file:s0 "$CONFIG_FILE" 2>/dev/null || true
 }
@@ -59,7 +61,7 @@ toggle_target() {
 }
 
 echo "=========================================="
-echo "  ART EnsureModifiable Patch v2.5"
+echo "  ART EnsureModifiable Patch v3.0"
 echo "=========================================="
 echo "  [Volume +] = Next | [Volume -] = Toggle"
 echo "=========================================="
@@ -68,8 +70,10 @@ PACKAGES=$(awk '$2 >= 10000 && $2 <= 19999 && $5 ~ /^default/ {print $1}' /data/
 [ -z "$PACKAGES" ] && PACKAGES=$(pm list packages -3 2>/dev/null | sed 's/^package://' | sort)
 
 while true; do
-    AUTO=$(get_auto_detect)
+    AUTO=$(get_prop auto_detect 1)
+    ALLU=$(get_prop all_user_apps 0)
     [ "$AUTO" = "1" ] && AUTO_LABEL="ON (Smart)" || AUTO_LABEL="OFF (Manual only)"
+    [ "$ALLU" = "1" ] && ALLU_LABEL="ON (All non-system apps)" || ALLU_LABEL="OFF"
 
     echo ""
     echo "[1] Smart Auto-Detect: $AUTO_LABEL"
@@ -78,17 +82,33 @@ while true; do
     [ "$key" = "ERR" ] && exit 0
     if [ "$key" = "DOWN" ]; then
         if [ "$AUTO" = "1" ]; then
-            set_auto_detect 0
+            save_props 0 "$ALLU"
             echo "  -> Smart Auto-Detect set to OFF"
         else
-            set_auto_detect 1
+            save_props 1 "$ALLU"
             echo "  -> Smart Auto-Detect set to ON"
         fi
         continue
     fi
 
     echo ""
-    echo "[2] Select / Deselect Specific Apps"
+    echo "[2] All User Apps Mode: $ALLU_LABEL"
+    echo "    (Vol+ = Next | Vol- = Toggle)"
+    key=$(read_key)
+    [ "$key" = "ERR" ] && exit 0
+    if [ "$key" = "DOWN" ]; then
+        if [ "$ALLU" = "1" ]; then
+            save_props "$AUTO" 0
+            echo "  -> All User Apps Mode set to OFF"
+        else
+            save_props "$AUTO" 1
+            echo "  -> All User Apps Mode set to ON"
+        fi
+        continue
+    fi
+
+    echo ""
+    echo "[3] Select / Deselect Specific Apps"
     echo "    (Vol+ = Skip | Vol- = Browse Apps)"
     key=$(read_key)
     [ "$key" = "ERR" ] && exit 0
@@ -108,7 +128,7 @@ while true; do
     fi
 
     echo ""
-    echo "[3] Save & Exit"
+    echo "[4] Save & Exit"
     echo "    (Vol+ = Loop | Vol- = Exit)"
     key=$(read_key)
     if [ "$key" = "DOWN" ] || [ "$key" = "ERR" ]; then

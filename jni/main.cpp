@@ -1,4 +1,5 @@
 #include <android/log.h>
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -68,6 +69,34 @@ static std::string trim_str(const std::string &s) {
     return s.substr(start, end - start);
 }
 
+static bool write_all(int fd, const void *buf, size_t len) {
+    const auto *p = reinterpret_cast<const uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool read_all(int fd, void *buf, size_t len) {
+    auto *p = reinterpret_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 static int open_mod_file(zygisk::Api *api, const char *filename, int flags) {
     int fd = -1;
     int dirfd = api->getModuleDir();
@@ -99,6 +128,91 @@ static std::string read_file_from_mod(zygisk::Api *api, const char *filename, bo
     return out;
 }
 
+// Companion runs in root/magiskd context so writing cache.txt & detected.txt never fails SELinux
+static void companion_handler(int client_fd) {
+    uint8_t op = 0;
+    uint32_t len = 0;
+    if (!read_all(client_fd, &op, 1) || !read_all(client_fd, &len, sizeof(len))) {
+        return;
+    }
+    if (len == 0 || len > 65536) {
+        return;
+    }
+
+    std::string payload(len, '\0');
+    if (!read_all(client_fd, payload.data(), len)) {
+        return;
+    }
+
+    uint8_t ok = 0;
+    if (op == 'C') {
+        std::string path = std::string(MOD_DIR_FALLBACK) + "/cache.txt";
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            if (write_all(fd, payload.data(), payload.size())) {
+                ok = 1;
+            }
+            close(fd);
+            chmod(path.c_str(), 0644);
+        }
+    } else if (op == 'D') {
+        std::string pkg = trim_str(payload);
+        if (!pkg.empty()) {
+            std::string path = std::string(MOD_DIR_FALLBACK) + "/detected.txt";
+            bool exists = false;
+            int rfd = open(path.c_str(), O_RDONLY);
+            if (rfd >= 0) {
+                std::string raw;
+                char buf[1024];
+                ssize_t n;
+                while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+                    raw.append(buf, static_cast<size_t>(n));
+                }
+                close(rfd);
+                std::istringstream iss(raw);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    if (trim_str(line) == pkg) {
+                        exists = true;
+                        break;
+                    }
+                }
+            }
+            if (!exists) {
+                int wfd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (wfd >= 0) {
+                    std::string entry = pkg + "\n";
+                    if (write_all(wfd, entry.data(), entry.size())) {
+                        ok = 1;
+                    }
+                    close(wfd);
+                    chmod(path.c_str(), 0644);
+                }
+            } else {
+                ok = 1;
+            }
+        }
+    }
+
+    write_all(client_fd, &ok, 1);
+}
+
+static bool send_to_companion(zygisk::Api *api, uint8_t op, const std::string &payload) {
+    if (payload.empty() || payload.size() > 65536) return false;
+    int cfd = api->connectCompanion();
+    if (cfd < 0) return false;
+    bool ok = false;
+    uint32_t len = static_cast<uint32_t>(payload.size());
+    if (write_all(cfd, &op, 1) && write_all(cfd, &len, sizeof(len)) && write_all(cfd, payload.data(), payload.size())) {
+        uint8_t ack = 0;
+        if (read_all(cfd, &ack, 1) && ack == 1) {
+            ok = true;
+        }
+    }
+    close(cfd);
+    return ok;
+}
+
 static void record_auto_detected_pkg(zygisk::Api *api, const std::string &pkg) {
     std::string raw = read_file_from_mod(api, "detected.txt");
     if (!raw.empty()) {
@@ -110,16 +224,19 @@ static void record_auto_detected_pkg(zygisk::Api *api, const std::string &pkg) {
             }
         }
     }
-    int fd = open_mod_file(api, "detected.txt", O_WRONLY | O_APPEND);
-    if (fd >= 0) {
-        std::string entry = pkg + "\n";
-        write(fd, entry.data(), entry.size());
-        close(fd);
+    if (!send_to_companion(api, 'D', pkg)) {
+        int fd = open_mod_file(api, "detected.txt", O_WRONLY | O_APPEND);
+        if (fd >= 0) {
+            std::string entry = pkg + "\n";
+            write_all(fd, entry.data(), entry.size());
+            close(fd);
+        }
     }
 }
 
 struct ModuleConfig {
     bool auto_detect = true;
+    bool all_user_apps = false;
     std::vector<std::string> targets;
 };
 
@@ -136,6 +253,10 @@ static ModuleConfig load_config(zygisk::Api *api) {
                 cfg.auto_detect = false;
             } else if (t == "auto_detect=1") {
                 cfg.auto_detect = true;
+            } else if (t == "all_user_apps=1") {
+                cfg.all_user_apps = true;
+            } else if (t == "all_user_apps=0") {
+                cfg.all_user_apps = false;
             }
         }
     }
@@ -169,13 +290,15 @@ static bool is_blacklisted_package(const std::string &pkg) {
         "com.google.android.gms",
         "com.google.android.gsf",
         "com.android.vending",
-        "com.google.android.webview",
         "com.android.webview",
+        "com.google.android.webview",
         "com.topjohnwu.magisk",
         "io.github.vvb2060.magisk",
         "org.lsposed.manager",
+        "io.github.jingmatrix.lsposed",
         "io.github.a13e300.ksuwebui",
-        "com.dergoogler.mmrl"
+        "com.dergoogler.mmrl",
+        "com.termux"
     };
     for (const char *b : kBlacklist) {
         if (pkg == b) return true;
@@ -183,14 +306,35 @@ static bool is_blacklisted_package(const std::string &pkg) {
     return false;
 }
 
-static bool buffer_has_packer_signature(const uint8_t *buf, size_t len) {
+static bool buffer_has_mod_or_packer_signature(const uint8_t *buf, size_t len) {
     static const char *kSignatures[] = {
+        // Native DEX-to-C / packers
         "libnpdcc",
         "libexec.so",
         "libexecmain.so",
         "libDexHelper.so",
         "libjiagu",
-        "libsecmain.so"
+        "libsecmain.so",
+        "libSignatureKiller",
+        "libdex2c",
+        "libkillpm",
+        // Signature-killer / mod assets & signing certs in ZIP central dir / APK Sig Block
+        "origin.apk",
+        "original.apk",
+        "MT_Hook",
+        "MT Manager",
+        "NP Manager",
+        "Android Debug",
+        "Tawfiq",
+        "tawfiq",
+        "killPM",
+        "KillSignature",
+        "SignatureKiller",
+        "LuckyPatcher",
+        "ApkTool",
+        "apktool",
+        "ReVanced",
+        "revanced"
     };
     for (const char *sig : kSignatures) {
         if (memmem(buf, len, sig, strlen(sig)) != nullptr) {
@@ -200,7 +344,7 @@ static bool buffer_has_packer_signature(const uint8_t *buf, size_t len) {
     return false;
 }
 
-static bool file_tail_has_packer(const std::string &path) {
+static bool file_tail_has_signature(const std::string &path) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
 
@@ -210,7 +354,8 @@ static bool file_tail_has_packer(const std::string &path) {
         return false;
     }
 
-    constexpr off_t kTailWindow = 1024 * 1024;
+    // Last 2 MB covers ZIP Central Directory + APK Signing Block (v2/v3) on almost all APKs
+    constexpr off_t kTailWindow = 2 * 1024 * 1024;
     off_t read_len = (st.st_size < kTailWindow) ? st.st_size : kTailWindow;
     off_t offset = st.st_size - read_len;
 
@@ -224,10 +369,10 @@ static bool file_tail_has_packer(const std::string &path) {
     close(fd);
     if (n <= 0) return false;
 
-    return buffer_has_packer_signature(buf.data(), static_cast<size_t>(n));
+    return buffer_has_mod_or_packer_signature(buf.data(), static_cast<size_t>(n));
 }
 
-static bool dir_apks_have_packer(const std::string &app_dir) {
+static bool dir_apks_have_signature(const std::string &app_dir) {
     DIR *d = opendir(app_dir.c_str());
     if (!d) return false;
     bool found = false;
@@ -235,7 +380,7 @@ static bool dir_apks_have_packer(const std::string &app_dir) {
     while ((e = readdir(d)) != nullptr) {
         size_t len = strlen(e->d_name);
         if (len > 4 && strcmp(e->d_name + len - 4, ".apk") == 0) {
-            if (file_tail_has_packer(app_dir + "/" + e->d_name)) {
+            if (file_tail_has_signature(app_dir + "/" + e->d_name)) {
                 found = true;
                 break;
             }
@@ -263,7 +408,7 @@ static bool is_auto_detected_protected_app(const std::string &pkg) {
             struct dirent *sub_ent;
             while ((sub_ent = readdir(sub_dir)) != nullptr) {
                 if (strncmp(sub_ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-                    if (dir_apks_have_packer(sub_path + "/" + sub_ent->d_name)) {
+                    if (dir_apks_have_signature(sub_path + "/" + sub_ent->d_name)) {
                         found = true;
                     }
                     break;
@@ -272,7 +417,7 @@ static bool is_auto_detected_protected_app(const std::string &pkg) {
             closedir(sub_dir);
             if (found) break;
         } else if (strncmp(ent->d_name, prefix.c_str(), prefix.size()) == 0) {
-            if (dir_apks_have_packer(std::string("/data/app/") + entry_name)) {
+            if (dir_apks_have_signature(std::string("/data/app/") + entry_name)) {
                 found = true;
             }
             break;
@@ -305,7 +450,15 @@ static uintptr_t get_module_base(const char *target_path) {
 struct SymMatch {
     std::string name;
     uintptr_t rel_addr;
+    bool return_true; // false => return 0 (IsUnmodifiable / IsWriteProtected), true => return 1 (EnsureModifiable)
 };
+
+static void add_unique_match(std::vector<SymMatch> &out, const char *sname, uintptr_t rel, bool ret_true) {
+    for (const auto &m : out) {
+        if (m.rel_addr == rel) return;
+    }
+    out.push_back({sname, rel, ret_true});
+}
 
 static size_t scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_vaddr, std::vector<SymMatch> &out) {
     size_t total_scanned = 0;
@@ -331,8 +484,15 @@ static size_t scan_elf_symtabs(const uint8_t *data, size_t size, uintptr_t min_v
             for (size_t j = 0; j < count; ++j) {
                 if (syms[j].st_value != 0 && syms[j].st_name < str_sec.sh_size) {
                     const char *sname = strtab + syms[j].st_name;
-                    if (strstr(sname, "EnsureModifiable") != nullptr) {
-                        out.push_back({sname, static_cast<uintptr_t>(syms[j].st_value - min_vaddr)});
+                    uintptr_t rel = static_cast<uintptr_t>(syms[j].st_value - min_vaddr);
+                    // 1. Java Reflection Field.set* + JNI + JIT constant folding immutability guards -> return false (0)
+                    if (strstr(sname, "IsUnmodifiable") != nullptr ||
+                        strstr(sname, "IsWriteProtected") != nullptr) {
+                        add_unique_match(out, sname, rel, false);
+                    }
+                    // 2. JNI EnsureModifiable guards -> return true (1) / no-op ret
+                    else if (strstr(sname, "EnsureModifiable") != nullptr) {
+                        add_unique_match(out, sname, rel, true);
                     }
                 }
             }
@@ -426,7 +586,7 @@ static bool decompress_gnu_debugdata(const uint8_t *comp_data, size_t comp_size,
     return ok;
 }
 
-static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, const char *elf_path) {
+static std::vector<SymMatch> find_target_offsets(zygisk::Api *api, const char *elf_path) {
     std::vector<SymMatch> matches;
 
     struct stat st {};
@@ -436,7 +596,8 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
     }
 
     std::ostringstream key_ss;
-    key_ss << static_cast<unsigned long long>(st.st_ino) << ":"
+    key_ss << "v3:"
+           << static_cast<unsigned long long>(st.st_ino) << ":"
            << static_cast<unsigned long long>(st.st_size) << ":"
            << static_cast<long long>(st.st_mtime);
     std::string expected_key = key_ss.str();
@@ -450,12 +611,13 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
             while (std::getline(iss, line)) {
                 std::string t = trim_str(line);
                 if (t.empty()) continue;
-                size_t sp = t.find(' ');
-                if (sp != std::string::npos) {
-                    uintptr_t rel = static_cast<uintptr_t>(strtoull(t.substr(0, sp).c_str(), nullptr, 16));
-                    std::string name = trim_str(t.substr(sp + 1));
-                    if (rel != 0 && !name.empty()) {
-                        matches.push_back({name, rel});
+                std::istringstream lss(t);
+                std::string hex_addr, mode_str, sym_name;
+                if (lss >> hex_addr >> mode_str >> sym_name) {
+                    uintptr_t rel = static_cast<uintptr_t>(strtoull(hex_addr.c_str(), nullptr, 16));
+                    bool ret_true = (mode_str == "1");
+                    if (rel != 0 && !sym_name.empty()) {
+                        add_unique_match(matches, sym_name.c_str(), rel, ret_true);
                     }
                 }
             }
@@ -497,7 +659,7 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
 
     scan_elf_symtabs(data, file_size, min_vaddr, matches);
 
-    if (matches.empty() && ehdr->e_shoff != 0 && ehdr->e_shstrndx < ehdr->e_shnum) {
+    if (ehdr->e_shoff != 0 && ehdr->e_shstrndx < ehdr->e_shnum) {
         const auto *shdrs = reinterpret_cast<const Elf64_Shdr *>(data + ehdr->e_shoff);
         const auto &shstr_sec = shdrs[ehdr->e_shstrndx];
         if (shstr_sec.sh_offset + shstr_sec.sh_size <= file_size) {
@@ -521,30 +683,32 @@ static std::vector<SymMatch> find_ensure_modifiable_offsets(zygisk::Api *api, co
     munmap(map, file_size);
 
     if (!matches.empty()) {
-        int cfd = open_mod_file(api, "cache.txt", O_WRONLY | O_TRUNC);
-        if (cfd >= 0) {
-            std::ostringstream out_ss;
-            out_ss << expected_key << "\n";
-            for (const auto &m : matches) {
-                out_ss << std::hex << m.rel_addr << " " << m.name << "\n";
+        std::ostringstream out_ss;
+        out_ss << expected_key << "\n";
+        for (const auto &m : matches) {
+            out_ss << std::hex << m.rel_addr << " " << (m.return_true ? "1" : "0") << " " << m.name << "\n";
+        }
+        std::string serialized = out_ss.str();
+        if (!send_to_companion(api, 'C', serialized)) {
+            int cfd = open_mod_file(api, "cache.txt", O_WRONLY | O_TRUNC);
+            if (cfd >= 0) {
+                write_all(cfd, serialized.data(), serialized.size());
+                close(cfd);
             }
-            std::string serialized = out_ss.str();
-            write(cfd, serialized.data(), serialized.size());
-            close(cfd);
         }
     }
 
     return matches;
 }
 
-static bool patch_return_true(uintptr_t addr) {
+static bool patch_return_bool(uintptr_t addr, bool return_true) {
     if (addr == 0) return false;
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) page_size = 4096;
 
     uintptr_t page_start = addr & ~(static_cast<uintptr_t>(page_size) - 1);
     size_t offset_in_page = addr - page_start;
-    size_t map_len = (offset_in_page + 8 > static_cast<size_t>(page_size))
+    size_t map_len = (offset_in_page + 12 > static_cast<size_t>(page_size))
                          ? static_cast<size_t>(page_size) * 2
                          : static_cast<size_t>(page_size);
 
@@ -560,19 +724,36 @@ static bool patch_return_true(uintptr_t addr) {
         0
     );
     if (new_map == MAP_FAILED) {
+        new_map = mmap(
+            reinterpret_cast<void *>(page_start),
+            map_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1,
+            0
+        );
+    }
+    if (new_map == MAP_FAILED) {
         LOGE("Anonymous mmap MAP_FIXED failed at 0x%lx: %s (errno=%d)", page_start, strerror(errno), errno);
         return false;
     }
 
     memcpy(new_map, backup.data(), map_len);
 
-    // ARM64: mov w0, #1 (0x52800020) ; ret (0xd65f03c0)
+    // ARM64 BTI-safe stub (12 bytes):
+    //   bti c       (0xd503245f) - NOP on ARMv8.0-8.4, valid landing pad on ARMv8.5+
+    //   mov w0, #0/1(0x52800000 / 0x52800020)
+    //   ret         (0xd65f03c0)
     auto *code = reinterpret_cast<uint32_t *>(addr);
-    code[0] = 0x52800020;
-    code[1] = 0xd65f03c0;
-    __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 8));
+    code[0] = 0xd503245fu;
+    code[1] = return_true ? 0x52800020u : 0x52800000u;
+    code[2] = 0xd65f03c0u;
+    __builtin___clear_cache(reinterpret_cast<char *>(addr), reinterpret_cast<char *>(addr + 12));
 
-    mprotect(new_map, map_len, PROT_READ | PROT_EXEC);
+    if (mprotect(new_map, map_len, PROT_READ | PROT_EXEC) != 0) {
+        LOGE("mprotect RX failed at 0x%lx: %s", page_start, strerror(errno));
+        return false;
+    }
     return true;
 }
 
@@ -601,7 +782,6 @@ public:
             return;
         }
 
-        // Extract base package name (strip ':subprocess' suffix if present)
         size_t colon = full_proc.find(':');
         std::string base_pkg = (colon == std::string::npos) ? full_proc : full_proc.substr(0, colon);
 
@@ -629,7 +809,10 @@ public:
             }
         }
 
-        // 3. Unload immediately from all normal apps so nothing is affected
+        if (!match_reason && cfg.all_user_apps) {
+            match_reason = "all-user-apps mode";
+        }
+
         if (!match_reason) {
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
@@ -646,9 +829,9 @@ public:
             return;
         }
 
-        auto offsets = find_ensure_modifiable_offsets(api_, LIBART_PATH);
+        auto offsets = find_target_offsets(api_, LIBART_PATH);
         if (offsets.empty()) {
-            LOGE("No EnsureModifiable symbols found for %s", full_proc.c_str());
+            LOGE("No ART final-field symbols found for %s", full_proc.c_str());
             api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -656,15 +839,15 @@ public:
         int patched = 0;
         for (const auto &sym : offsets) {
             uintptr_t addr = base + sym.rel_addr;
-            if (patch_return_true(addr)) {
+            if (patch_return_bool(addr, sym.return_true)) {
                 ++patched;
             }
         }
         if (patched > 0) {
-            LOGI("Applied %d EnsureModifiable patch(es) to %s (%s)", patched, full_proc.c_str(), match_reason);
+            LOGI("Applied %d ART final-field patch(es) to %s (%s)", patched, full_proc.c_str(), match_reason);
         }
 
-        // 4. Unload module library after inline patch for Shamiko/NoHello stealth
+        // Unload module library after inline patch for Shamiko/NoHello stealth
         api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
 
@@ -674,3 +857,4 @@ private:
 };
 
 REGISTER_ZYGISK_MODULE(ArtFinalPatchModule)
+REGISTER_ZYGISK_COMPANION(companion_handler)

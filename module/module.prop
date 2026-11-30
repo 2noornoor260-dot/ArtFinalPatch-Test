@@ -1,6 +1,6 @@
 id=art_final_patch
 name=ART EnsureModifiable Patch
-version=v2.5
-versionCode=25
+version=v3.0
+versionCode=30
 author=CustomPatch
-description=Fast, lightweight per-app EnsureModifiable patch for Android 17. Instant KsuWebUI loading, smart auto-detection, and Shamiko/NoHello stealth.
+description=Fixes Android 17 static final field restriction in Java Reflection (Field.set/IsUnmodifiable), JNI (EnsureModifiable), and JIT constant folding with Companion caching & Shamiko stealth.

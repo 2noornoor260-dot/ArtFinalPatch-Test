@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>ART EnsureModifiable Patch</title>
+<title>ART Final Field Patch v3.0</title>
 <style>
   :root {
     --bg: #000000;
@@ -37,6 +37,7 @@
     justify-content: space-between;
     gap: 12px;
   }
+  .divider { height: 1px; background: var(--border); margin: 12px 0; }
   .title { font-size: 15px; font-weight: 600; }
   .desc { font-size: 12px; color: var(--sub); margin-top: 3px; line-height: 1.4; }
   .switch {
@@ -79,11 +80,7 @@
     margin-bottom: 10px;
   }
   .search:focus { border-color: var(--blue); }
-  .hint {
-    font-size: 12px;
-    color: var(--sub);
-    margin: 0 2px 10px;
-  }
+  .hint { font-size: 12px; color: var(--sub); margin: 0 2px 10px; }
   .app-item {
     display: flex;
     align-items: center;
@@ -105,16 +102,8 @@
     background: rgba(48, 209, 88, 0.15);
     color: var(--accent);
   }
-  .badge-auto {
-    background: rgba(10, 132, 255, 0.16);
-    color: #5ac8fa;
-  }
-  .empty {
-    text-align: center;
-    color: var(--sub);
-    font-size: 13px;
-    padding: 24px 12px;
-  }
+  .badge-auto { background: rgba(10, 132, 255, 0.16); color: #5ac8fa; }
+  .empty { text-align: center; color: var(--sub); font-size: 13px; padding: 24px 12px; }
   .toast {
     position: fixed;
     bottom: 20px;
@@ -134,17 +123,28 @@
 </style>
 </head>
 <body>
-  <h1>ART EnsureModifiable Patch</h1>
-  <div class="subtitle">Smart per-app protection • Normal &amp; system apps untouched</div>
+  <h1>ART Final Field Patch v3.0</h1>
+  <div class="subtitle">Reflection + JNI + JIT fix for Android 17 • System &amp; Google apps untouched</div>
 
   <div class="card">
     <div class="row">
       <div>
         <div class="title">Smart Auto-Detect</div>
-        <div class="desc">Automatically patches only apps with DEX-to-C / static-field packers (<code>libnpdcc*</code>, etc.). Normal apps are never touched.</div>
+        <div class="desc">Automatically patches modded APKs &amp; packers (<code>MT</code>, <code>NP</code>, <code>Tawfiq/killPM</code>, <code>libnpdcc*</code>, etc.).</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="autoToggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="divider"></div>
+    <div class="row">
+      <div>
+        <div class="title">All User Apps Mode (Optional)</div>
+        <div class="desc">Applies the fix to all non-system, non-Google user apps automatically if a custom mod isn't auto-detected.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="allUserToggle">
         <span class="slider"></span>
       </label>
     </div>
@@ -161,6 +161,7 @@
   let selectedSet = new Set();
   let autoDetectedSet = new Set();
   let autoEnabled = true;
+  let allUserEnabled = false;
   let toastTimer = null;
   let writeChain = Promise.resolve();
 
@@ -195,7 +196,7 @@
   }
 
   function saveTargets() {
-    const lines = ["# Managed by ART EnsureModifiable WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
+    const lines = ["# Managed by ART Final Field Patch WebUI", ...Array.from(selectedSet).sort()].join("\n") + "\n";
     const b64 = btoa(lines);
     enqueueWrite(
       `printf '%s' '${b64}' | base64 -d > ${MODDIR}/targets.txt && chmod 0644 ${MODDIR}/targets.txt && chcon u:object_r:system_file:s0 ${MODDIR}/targets.txt 2>/dev/null || true`,
@@ -203,13 +204,13 @@
     );
   }
 
-  function saveAutoDetect(enabled) {
-    autoEnabled = enabled;
-    const val = enabled ? "1" : "0";
+  function saveConfig(msg) {
+    const cfg = `auto_detect=${autoEnabled ? "1" : "0"}\nall_user_apps=${allUserEnabled ? "1" : "0"}\n`;
+    const b64 = btoa(cfg);
     renderList();
     enqueueWrite(
-      `printf 'auto_detect=%s\n' '${val}' > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop && chcon u:object_r:system_file:s0 ${MODDIR}/config.prop 2>/dev/null || true`,
-      `Smart Auto-Detect ${enabled ? "Enabled" : "Disabled"}`
+      `printf '%s' '${b64}' | base64 -d > ${MODDIR}/config.prop && chmod 0644 ${MODDIR}/config.prop && chcon u:object_r:system_file:s0 ${MODDIR}/config.prop 2>/dev/null || true`,
+      msg
     );
   }
 
@@ -305,9 +306,16 @@
 
   async function init() {
     const autoToggle = document.getElementById("autoToggle");
-    autoToggle.addEventListener("change", () => saveAutoDetect(autoToggle.checked));
+    const allUserToggle = document.getElementById("allUserToggle");
+    autoToggle.addEventListener("change", () => {
+      autoEnabled = autoToggle.checked;
+      saveConfig(`Smart Auto-Detect ${autoEnabled ? "Enabled" : "Disabled"}`);
+    });
+    allUserToggle.addEventListener("change", () => {
+      allUserEnabled = allUserToggle.checked;
+      saveConfig(`All User Apps ${allUserEnabled ? "Enabled" : "Disabled"}`);
+    });
 
-    // Single fast command reading plain text files (< 15ms, zero app_process overhead)
     const res = await execCmd(
       `printf '===CFG===\n'; cat ${MODDIR}/config.prop 2>/dev/null; ` +
       `printf '\n===TGT===\n'; cat ${MODDIR}/targets.txt 2>/dev/null; ` +
@@ -322,7 +330,9 @@
     const pkgsPart = text.split("===PKGS===")[1] || "";
 
     autoEnabled = !cfgPart.includes("auto_detect=0");
+    allUserEnabled = cfgPart.includes("all_user_apps=1");
     autoToggle.checked = autoEnabled;
+    allUserToggle.checked = allUserEnabled;
 
     tgtPart.split(/\r?\n/).forEach(line => {
       const s = line.trim();
